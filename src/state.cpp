@@ -8,6 +8,9 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
+#include <sstream>
 #include <string>
 #include <utility>
 
@@ -265,6 +268,9 @@ State::State(StateOptions Options)
       lua_setglobal(L, Name);
     }
   }
+
+  if (Options.Sandbox)
+    luaL_sandbox(L);
 
   Core->L = L;
   Core->World.Attach(L);
@@ -529,7 +535,8 @@ std::uint64_t StartTask(lua_State *VM, StartMode Mode, double Delay,
 }
 } // namespace detail
 
-ExecutionResult State::Execute(std::string_view Source) {
+ExecutionResult State::Execute(std::string_view Source,
+                               std::string_view Name) {
   if (!IsReady())
     return ExecutionResult(
         ErrorDiagnostic(ErrorCategory::Runtime, "the state is not ready"));
@@ -553,8 +560,7 @@ ExecutionResult State::Execute(std::string_view Source) {
           [&] {
             Co = lua_newthread(R.L);
             ThreadRef = luna::detail::PinTop(R.L);
-            Compiled =
-                detail::CompileInto(Co, Source, std::string_view(), Error);
+            Compiled = detail::CompileInto(Co, Source, Name, Error);
           },
           Fault)) {
     if (ThreadRef != LUA_NOREF)
@@ -760,6 +766,181 @@ bool GlobalCall(State &Owner, std::string_view Path,
 }
 } // namespace detail
 
+ExecutionResult State::ExecuteFile(const std::filesystem::path &Path) {
+  std::ifstream File(Path, std::ios::binary);
+  if (!File)
+    return ExecutionResult(ErrorDiagnostic(
+        ErrorCategory::Compile, "cannot read '" + Path.generic_string() + "'"));
+  std::ostringstream Text;
+  Text << File.rdbuf();
+  return Execute(Text.str(), Path.generic_string());
+}
+
+namespace detail {
+namespace {
+// require itself is Luau, so a module body runs as an ordinary call in the
+// requiring task and may wait. The host side only finds and compiles source.
+constexpr const char *kRequireSource = R"(
+local load, pause, pcall, error, type, typeof, pack, running = ...
+local cache, loading = {}, {}
+return function(name)
+  if type(name) ~= "string" then
+    error("require expects a module name, got " .. typeof(name), 2)
+  end
+  local found = cache[name]
+  if found ~= nil then
+    return found
+  end
+  local current = running()
+  while loading[name] ~= nil do
+    if loading[name] == current then
+      error("module '" .. name .. "' requires itself", 2)
+    end
+    -- Another task is running this module's body; wait for it to finish.
+    pause()
+    found = cache[name]
+    if found ~= nil then
+      return found
+    end
+  end
+  local body = load(name)
+  loading[name] = current
+  local result = pack(pcall(body))
+  loading[name] = nil
+  if not result[1] then
+    error(result[2], 0)
+  end
+  if result.n ~= 2 or result[2] == nil then
+    error("module '" .. name .. "' must return exactly one value", 2)
+  end
+  cache[name] = result[2]
+  return result[2]
+end
+)";
+
+// load(name): the module's compiled body, or an error naming why there is none.
+int LoadModule(lua_State *L) {
+  size_t Length = 0;
+  const char *Text = luaL_checklstring(L, 1, &Length);
+  const std::string Name(Text, Length);
+  Runtime *R = RuntimeFromLua(L);
+  std::optional<std::string> Source;
+  std::string Error;
+  try {
+    if (R && R->Modules)
+      Source = R->Modules(Name);
+  } catch (const std::exception &Thrown) {
+    Error = "cannot load module '" + Name + "': " + Thrown.what();
+  } catch (...) {
+    Error = "cannot load module '" + Name + "'";
+  }
+  if (Error.empty() && !Source)
+    Error = "module '" + Name + "' was not found";
+  if (Error.empty() && !CompileInto(L, *Source, Name, Error))
+    Error = Error.empty() ? "module '" + Name + "' did not compile" : Error;
+  if (!Error.empty()) {
+    luaL_error(L, "%s", Error.c_str());
+    return 0;
+  }
+  return 1;
+}
+
+bool IsSafeModulePath(std::string_view Name) {
+  if (Name.empty() || Name.find('\\') != std::string_view::npos ||
+      Name.find(':') != std::string_view::npos || Name.front() == '/')
+    return false;
+  std::size_t Start = 0;
+  while (Start <= Name.size()) {
+    const std::size_t Slash = Name.find('/', Start);
+    const std::string_view Segment =
+        Name.substr(Start, Slash == std::string_view::npos ? std::string_view::npos
+                                                           : Slash - Start);
+    if (Segment.empty() || Segment == "..")
+      return false;
+    if (Slash == std::string_view::npos)
+      break;
+    Start = Slash + 1;
+  }
+  return true;
+}
+} // namespace
+} // namespace detail
+
+ModuleLoader DirectoryLoader(std::filesystem::path Root) {
+  return [Root = std::move(Root)](
+             std::string_view Name) -> std::optional<std::string> {
+    while (Name.substr(0, 2) == "./")
+      Name.remove_prefix(2);
+    if (!detail::IsSafeModulePath(Name))
+      return std::nullopt;
+    const std::filesystem::path Base = Root / std::filesystem::path(Name);
+    for (const std::filesystem::path &Candidate :
+         {std::filesystem::path(Base).concat(".luau"),
+          std::filesystem::path(Base).concat(".lua"), Base / "init.luau"}) {
+      std::error_code Ignored;
+      if (!std::filesystem::is_regular_file(Candidate, Ignored))
+        continue;
+      std::ifstream File(Candidate, std::ios::binary);
+      if (!File)
+        continue;
+      return std::string(std::istreambuf_iterator<char>(File),
+                         std::istreambuf_iterator<char>());
+    }
+    return std::nullopt;
+  };
+}
+
+RegistrationResult State::SetModuleLoader(ModuleLoader Loader) {
+  if (!IsReady())
+    return RegistrationResult(
+        ErrorDiagnostic(ErrorCategory::Registration, "the state is not ready"));
+
+  detail::Runtime &R = *Core;
+  R.Modules = std::move(Loader);
+  if (R.RequireInstalled)
+    return RegistrationResult();
+
+  lua_State *L = R.L;
+  const detail::Target Pause =
+      detail::MakeCall([]() { luna::Suspend(0.0); }, "require");
+  std::string Error;
+  std::string Fault;
+  const bool Ran = detail::RunGuarded(
+      R,
+      [&] {
+        if (!detail::CompileInto(L, detail::kRequireSource, "luna.require",
+                                 Error))
+          return;
+        lua_pushcfunction(L, &detail::LoadModule, "require.load");
+        Pause.Push(L, Pause.Ctx.get());
+        lua_getglobal(L, "pcall");
+        lua_getglobal(L, "error");
+        lua_getglobal(L, "type");
+        lua_getglobal(L, "typeof");
+        lua_getfield(L, LUA_GLOBALSINDEX, "table");
+        lua_getfield(L, -1, "pack");
+        lua_remove(L, -2);
+        lua_getfield(L, LUA_GLOBALSINDEX, "coroutine");
+        lua_getfield(L, -1, "running");
+        lua_remove(L, -2);
+        lua_call(L, 8, 1);
+        // Written raw and around a sandbox, like any other registration.
+        const bool Locked = lua_getreadonly(L, LUA_GLOBALSINDEX) != 0;
+        lua_setreadonly(L, LUA_GLOBALSINDEX, 0);
+        lua_setfield(L, LUA_GLOBALSINDEX, "require");
+        lua_setreadonly(L, LUA_GLOBALSINDEX, Locked ? 1 : 0);
+      },
+      Fault);
+  if (!Ran || !Error.empty())
+    return RegistrationResult(ErrorDiagnostic(
+        ErrorCategory::Registration,
+        "cannot install require: " + (Error.empty() ? Fault : Error)));
+
+  R.World.AddSymbol("require", SymbolKind::Function, 1, 1);
+  R.RequireInstalled = true;
+  return RegistrationResult();
+}
+
 Chunk State::Load(std::string_view Source, std::string_view Name) {
   if (!IsReady())
     return Chunk();
@@ -812,7 +993,7 @@ Chunk State::Load(std::string_view Source, std::string_view Name) {
   return Result;
 }
 
-std::uint64_t State::Spawn(std::string_view Source) {
+std::uint64_t State::Spawn(std::string_view Source, std::string_view Name) {
   if (!IsReady())
     return 0;
 
@@ -829,8 +1010,7 @@ std::uint64_t State::Spawn(std::string_view Source) {
           [&] {
             Co = lua_newthread(R.L);
             ThreadRef = luna::detail::PinTop(R.L);
-            Compiled =
-                detail::CompileInto(Co, Source, std::string_view(), Error);
+            Compiled = detail::CompileInto(Co, Source, Name, Error);
           },
           Fault)) {
     if (ThreadRef != LUA_NOREF)

@@ -645,6 +645,19 @@ void LinkBatch(Runtime &R, Batch &Pending, std::string &Error) {
     return;
 }
 
+// Undoes luaL_sandbox for the length of a commit: the globals and every table
+// directly in them become writable, and safeenv is off while they change.
+void Unsandbox(lua_State *L) {
+  lua_setsafeenv(L, LUA_GLOBALSINDEX, 0);
+  lua_setreadonly(L, LUA_GLOBALSINDEX, 0);
+  lua_pushnil(L);
+  while (lua_next(L, LUA_GLOBALSINDEX) != 0) {
+    if (lua_istable(L, -1))
+      lua_setreadonly(L, -1, 0);
+    lua_pop(L, 1);
+  }
+}
+
 // What a Lua error said, as a registration diagnostic.
 std::string Describe(const std::string &Text) {
   std::string Message = "registration failed: " + Text;
@@ -912,11 +925,17 @@ RegistrationResult Commit(Runtime &Core, Batch &&Pending) {
     return RegistrationResult(
         ErrorDiagnostic(ErrorCategory::Registration, std::move(Error)));
 
+  // A state sandboxed through its options lets a commit write: the globals and
+  // the tables in them are unlocked here and locked again below, whatever the
+  // outcome.
+  const bool Sandboxed = R->Settings.Sandbox;
   const Model::Checkpoint Before = World.Mark();
   std::string Fault;
   const bool Linked = RunGuarded(
       *R,
       [&] {
+        if (Sandboxed)
+          Unsandbox(L);
         World.LockClasses(false);
         LinkBatch(*R, Pending, Error);
       },
@@ -945,7 +964,14 @@ RegistrationResult Commit(Runtime &Core, Batch &&Pending) {
     World.Seal();
   }
 
-  RunGuarded(*R, [&] { World.LockClasses(true); }, Ignored);
+  RunGuarded(
+      *R,
+      [&] {
+        World.LockClasses(true);
+        if (Sandboxed)
+          luaL_sandbox(L);
+      },
+      Ignored);
   if (!Error.empty())
     return RegistrationResult(
         ErrorDiagnostic(ErrorCategory::Registration, std::move(Error)));

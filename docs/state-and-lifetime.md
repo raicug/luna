@@ -20,6 +20,7 @@ struct StateOptions {
   std::size_t MemoryLimitBytes = 0;      // allocator ceiling; 0 is no limit
   bool StripUnsafeLibs = false;          // remove io, package and debug
   bool StrictMembers = false;            // unknown member reads raise an error
+  bool Sandbox = false;                  // lock the globals, keep registration
   std::function<void(const TaskFailure &)> OnTaskError;
 };
 ```
@@ -30,6 +31,7 @@ struct StateOptions {
 | `MemoryLimitBytes` | A ceiling on the Luau allocator. An allocation past it fails with `not enough memory`, and the state stays usable. |
 | `StripUnsafeLibs` | Sets `io`, `package` and `debug` to `nil`. `os` stays: Luau's `os` is only `clock`, `time`, `date` and `difftime`. |
 | `StrictMembers` | Reading a member a class does not have raises `X is not a valid member of Y`, instead of returning `nil`. |
+| `Sandbox` | Sandboxes the state from the start, and keeps registering possible: each commit unlocks what it writes and locks everything again. See [Sandboxing](#sandboxing). |
 | `OnTaskError` | Receives failures from tasks nobody is waiting on. See [Tasks and scheduling](tasks-and-scheduling.md#failures-in-background-tasks). |
 
 `state.Options()` returns the options a state was made with, and `state.MemoryUsed()` the bytes the VM currently holds.
@@ -83,6 +85,17 @@ state.Sandbox();
 ```
 
 `Sandbox()` calls Luau's `luaL_sandbox`: the globals and the standard library tables become read-only, and scripts can no longer add globals. Because registration writes globals, **register everything first, then sandbox**. A commit after `Sandbox()` is refused with a diagnostic that says so; it does not throw.
+
+To register at any time and still keep scripts out of the globals, set the option instead:
+
+```cpp
+luna::StateOptions options;
+options.Sandbox = true;
+luna::State state(options);   // sandboxed before any script runs
+state.Bindings().Register("Late", [] {});   // still accepted
+```
+
+Each commit unlocks the globals and the tables directly in them, links, and runs `luaL_sandbox` again, whether the commit succeeded or was rolled back. `SetModuleLoader` works the same way. One thing to know: in a sandboxed environment Luau resolves a script's global lookups when the chunk is *loaded*. A global added later is still found, but a `Chunk` loaded before a commit that *replaced* a global (adding an overload to an existing function, say) keeps calling the old value. Load it again after such a commit.
 
 ## Reading the model
 

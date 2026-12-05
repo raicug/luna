@@ -15,8 +15,7 @@ The older `luna::detail::RegisteredClassTrait` works too. This is what lets a pa
 ## A class
 
 ```cpp
-luna::ClassBuilder<Sprite> sprites = studio.RegisterClass<Sprite>(
-    "Sprite", luna::StableTypeKey("app.Sprite"));
+luna::ClassBuilder<Sprite> sprites = studio.RegisterClass<Sprite>("Sprite");
 
 sprites.Factory("new", [](double w, double h) { return Sprite{w, h}; })
     .StaticMethod("Unit", [] { return Sprite{1, 1}; })
@@ -47,12 +46,15 @@ print(s:Area(), s.Height, tostring(s), Studio.Sprite.Max)
 | `Property(name, getter, setter)` | Read-write |
 | `Property(name, getter, setter, PropertyPolicy::Notify(hook))` | Read-write, with a hook run after each successful write |
 | `Field(name, &T::member)` | Read-write access to a data member, by value |
+| `Field(name, &T::member, PropertyPolicy::Notify(hook))` | Read-write, with a hook run after each successful write |
+| `ReadOnlyField(name, &T::member)` | Read-only access to a data member |
 | `Operator(op, callable)` | A metamethod |
 | `Constant(name, OwnedValue)` | An immutable value on the class table |
 | `TypeName(name)` | What `typeof` reports, when it should not be the class name |
 | `BaseOf<B>(baseName)` | Inherit from an already-registered base |
 | `BorrowedFrom(handle)` | Tie borrowed instances to a `LifetimeHandle` |
-| `Commit()` | Publish |
+| `Commit()` | Publish this class, and nothing else staged on its namespace |
+| `Stage()` | Hand this class to its namespace, so the namespace's `Commit()` publishes it with everything else, as one batch. See [Who publishes what](namespaces-constants-and-enums.md#who-publishes-what) |
 
 Everything is staged and validated before anything is linked. Methods may repeat a name (an overload set); a property or field may not share a name with a method or with another property or field, and a static function may not share one with a constant. These are refused at commit with a message that names the member.
 
@@ -65,6 +67,15 @@ sprites.Property("Width", getter, setter,
 ```
 
 The hook runs after the setter succeeded, with the receiver and the property name. A setter that throws does not run it.
+
+A plain data member takes the same policy, with no getter or setter to write:
+
+```cpp
+sprites.Field("Visible", &Sprite::Visible,
+              luna::PropertyPolicy::Notify(
+                  [](Sprite &self, std::string_view) { redraw(self); }))
+    .ReadOnlyField("Id", &Sprite::Id);   // `s.Id = 2` is an error
+```
 
 ## Operators
 
@@ -111,6 +122,16 @@ registry.RegisterFunction("early", [](Sprite &s) { return s.Width; });
 // or in the same commit
 ```
 
+To put them in the same commit, stage the class into the namespace (or a `registry.BeginBatch()`) that holds the callable, and commit that:
+
+```cpp
+luna::NamespaceBuilder batch = registry.BeginBatch();
+batch.RegisterFunction("early", [](Sprite &s) { return s.Width; });
+luna::ClassBuilder<Sprite> sprites = batch.RegisterClass<Sprite>("Sprite");
+sprites.Factory("new", [] { return Sprite{}; }).Stage();
+batch.Commit();   // early and Sprite arrive together
+```
+
 The reason is that a parameter check is resolved to the class's id when the callable is linked. luna refuses the registration rather than guess, because an unresolved class would accept any instance. The same rule covers classes inside containers: `std::vector<Sprite>` counts.
 
 At runtime a class-typed position that somehow has no class refuses every instance.
@@ -148,11 +169,11 @@ A `T &` return is borrowed too: the script gets the host's object, and a write r
 struct Entity { double Id = 0; double Describe() const; };
 struct Player : Entity { double Score = 0; };
 
-luna::ClassBuilder<Entity> entities = studio.RegisterClass<Entity>("Entity", luna::StableTypeKey("app.Entity"));
+luna::ClassBuilder<Entity> entities = studio.RegisterClass<Entity>("Entity");
 entities.Method("Describe", &Entity::Describe).Field("Id", &Entity::Id);
 entities.Commit();
 
-luna::ClassBuilder<Player> players = studio.RegisterClass<Player>("Player", luna::StableTypeKey("app.Player"));
+luna::ClassBuilder<Player> players = studio.RegisterClass<Player>("Player");
 players.Factory("new", [] { return Player{}; }).Field("Score", &Player::Score);
 players.BaseOf<Entity>("Studio.Entity");
 players.Commit();

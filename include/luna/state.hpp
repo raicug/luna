@@ -7,8 +7,10 @@
 #include <luna/value.hpp>
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -46,6 +48,10 @@ public:
   [[nodiscard]] const ErrorDiagnostic *Diagnostic() const noexcept {
     return Data ? nullptr : &Failure;
   }
+  // The failure as "chunk:line: message", or empty on success.
+  [[nodiscard]] std::string Message() const {
+    return Data ? std::string() : Failure.Where();
+  }
 
   [[nodiscard]] const T &Value() const & noexcept { return *Data; }
   [[nodiscard]] T Value() && { return std::move(*Data); }
@@ -69,6 +75,10 @@ public:
   [[nodiscard]] explicit operator bool() const noexcept { return IsSuccess(); }
   [[nodiscard]] const ErrorDiagnostic *Diagnostic() const noexcept {
     return IsSuccess() ? nullptr : &Failure;
+  }
+  // The failure as "chunk:line: message", or empty on success.
+  [[nodiscard]] std::string Message() const {
+    return IsSuccess() ? std::string() : Failure.Where();
   }
 
 private:
@@ -95,10 +105,28 @@ struct StateOptions {
   // written.
   bool StrictMembers = false;
 
+  // Locks the globals against scripts from the start, as State::Sandbox does,
+  // but keeps registration working: each commit unlocks what it writes and
+  // locks everything again when it is done. A chunk loaded before a commit
+  // that replaced a global (an added overload) keeps the old value.
+  bool Sandbox = false;
+
   // Called on the thread that is pumping the scheduler. It may call back into
   // the State; an exception it throws is swallowed.
   std::function<void(const TaskFailure &)> OnTaskError;
 };
+
+// Returns the source of the module a script asked for with require(Name), or
+// nothing when there is no such module. Name is exactly what the script passed.
+// An exception it throws becomes the script's error.
+using ModuleLoader =
+    std::function<std::optional<std::string>(std::string_view Name)>;
+
+// A loader that reads modules from files under Root. require("ui/menu") tries
+// Root/ui/menu.luau, Root/ui/menu.lua and Root/ui/menu/init.luau, in that
+// order. A leading "./" is ignored; an absolute path, a backslash or a ".."
+// segment finds nothing, so a script cannot read outside Root.
+[[nodiscard]] ModuleLoader DirectoryLoader(std::filesystem::path Root);
 
 class ReflectionSnapshot {
 public:
@@ -174,9 +202,19 @@ public:
   [[nodiscard]] std::size_t MemoryUsed() const noexcept;
   [[nodiscard]] const StateOptions &Options() const noexcept;
   // Locks the globals against scripts. Register everything first: a commit
-  // after this is refused.
+  // after this is refused. StateOptions::Sandbox locks them without that limit.
   void Sandbox();
-  [[nodiscard]] ExecutionResult Execute(std::string_view Source);
+  // Name is what errors and tracebacks call the chunk ("luna" when empty).
+  [[nodiscard]] ExecutionResult Execute(std::string_view Source,
+                                        std::string_view Name = "");
+  // Reads the file and runs it like Execute, named by its path.
+  [[nodiscard]] ExecutionResult ExecuteFile(const std::filesystem::path &Path);
+  // Installs the global require. Each module runs once, in the task of the
+  // first script that requires it (so it may wait), and every later require
+  // returns the value it returned. A module must return exactly one value, and
+  // a module that requires itself, directly or not, is an error. Calling this
+  // again replaces the loader and keeps the modules already loaded.
+  RegistrationResult SetModuleLoader(ModuleLoader Loader);
   [[nodiscard]] Chunk Load(std::string_view Source, std::string_view Name = "");
 
   template <class T> [[nodiscard]] Outcome<T> Get(std::string_view Path);
@@ -187,7 +225,8 @@ public:
 
   // Starts source as a task and returns at its first suspension. Returns 0 when
   // it does not compile; every failure, that one included, goes to OnTaskError.
-  [[nodiscard]] std::uint64_t Spawn(std::string_view Source);
+  [[nodiscard]] std::uint64_t Spawn(std::string_view Source,
+                                    std::string_view Name = "");
   void Tick(double DeltaSeconds);
   bool Cancel(std::uint64_t Handle);
   [[nodiscard]] std::uint32_t PendingTasks() const noexcept;

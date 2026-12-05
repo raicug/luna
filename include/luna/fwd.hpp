@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <ostream>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -94,8 +95,13 @@ public:
       : Failure(std::move(Failed)) {}
 
   [[nodiscard]] bool IsSuccess() const noexcept { return !Failure.has_value(); }
+  [[nodiscard]] explicit operator bool() const noexcept { return IsSuccess(); }
   [[nodiscard]] const ErrorDiagnostic *Diagnostic() const noexcept {
     return Failure ? &*Failure : nullptr;
+  }
+  // The failure as "chunk:line: message", or empty on success.
+  [[nodiscard]] std::string Message() const {
+    return Failure ? Failure->Where() : std::string();
   }
 
 private:
@@ -109,8 +115,13 @@ public:
       : Failure(std::move(Failed)) {}
 
   [[nodiscard]] bool IsSuccess() const noexcept { return !Failure.has_value(); }
+  [[nodiscard]] explicit operator bool() const noexcept { return IsSuccess(); }
   [[nodiscard]] const ErrorDiagnostic *Diagnostic() const noexcept {
     return Failure ? &*Failure : nullptr;
+  }
+  // The failure as "chunk:line: message", or empty on success.
+  [[nodiscard]] std::string Message() const {
+    return Failure ? Failure->Where() : std::string();
   }
   [[nodiscard]] bool IsInterrupted() const noexcept {
     return Failure && Failure->Category() == ErrorCategory::Interrupted;
@@ -129,6 +140,20 @@ private:
   std::optional<ErrorDiagnostic> Failure;
   bool Parked = false;
 };
+
+// Writes "chunk:line: message"; a result writes "ok" when it succeeded.
+inline std::ostream &operator<<(std::ostream &Out,
+                                const ErrorDiagnostic &Error) {
+  return Out << Error.Where();
+}
+inline std::ostream &operator<<(std::ostream &Out,
+                                const RegistrationResult &Result) {
+  return Out << (Result.IsSuccess() ? std::string("ok") : Result.Message());
+}
+inline std::ostream &operator<<(std::ostream &Out,
+                                const ExecutionResult &Result) {
+  return Out << (Result.IsSuccess() ? std::string("ok") : Result.Message());
+}
 
 class Diag {
 public:

@@ -1,6 +1,6 @@
 # Namespaces, constants and enums
 
-A namespace is a Luau table that groups registrations. Namespaces nest, and every builder in a chain stages into **one pending batch** that publishes when any builder in the chain commits.
+A namespace is a Luau table that groups registrations. Namespaces nest. A namespace and its child namespaces stage into **one pending batch**, which the namespace's `Commit()` publishes. A class or enum builder publishes only itself, unless it hands itself to the namespace with `Stage()`.
 
 ## Namespaces
 
@@ -26,23 +26,36 @@ cannot register 'blocked.fn': 'blocked' is already bound to a value that is not 
 | `RegisterFunction(name, callable)` | A function |
 | `RegisterConstant(name, OwnedValue)` | An immutable value |
 | `RegisterNamespace(name)` | A child namespace sharing this batch |
-| `RegisterClass<T>(name, key)` | A class; returns a `ClassBuilder<T>` |
-| `RegisterEnum<E>(name, key)` | An enum; returns an `EnumBuilder<E>` |
+| `RegisterClass<T>(name[, key])` | A class; returns a `ClassBuilder<T>` |
+| `RegisterEnum<E>(name[, key])` | An enum; returns an `EnumBuilder<E>` |
 | `RegisterValue(name, factory, policy)` | One published instance |
-| `Commit()` | Validates and publishes the whole batch |
+| `Commit()` | Validates and publishes the batch: what was registered on this namespace and its children, and every class or enum staged into it |
 
-`BindingRegistry` offers the same registrations except constants: it stages and commits a function or a value in one call, and returns a builder for a namespace, a class or an enum. Put a constant in a namespace.
+`BindingRegistry` offers the same registrations except constants: it stages and commits a function or a value in one call, and returns a builder for a namespace, a class or an enum. Put a constant in a namespace. `registry.BeginBatch()` returns a namespace builder for the global scope, for staging several global registrations and publishing them together.
 
-### One batch, one commit
+### Who publishes what
+
+Each builder's `Commit()` publishes what that builder holds, and nothing else:
 
 ```cpp
 studio.RegisterFunction("Open", [] {});
-luna::ClassBuilder<Sprite> sprites = studio.RegisterClass<Sprite>("Sprite", key);
+luna::ClassBuilder<Sprite> sprites = studio.RegisterClass<Sprite>("Sprite");
 sprites.Factory("new", [] { return Sprite{}; });
-sprites.Commit();        // publishes Open *and* Sprite
+sprites.Commit();        // publishes Studio.Sprite only
+studio.Commit();         // publishes Studio.Open
 ```
 
-A builder's `Commit()` takes everything staged in its chain, including what other builders in the chain staged. That is what lets a function and the class it takes register together, and it is why a function over a class that is not yet registered is refused unless the class is in the same batch (see [Classes and userdata](classes-and-userdata.md#registration-order)).
+To publish a class or enum *together* with its namespace, all or nothing, call its `Stage()` instead of `Commit()`. That hands it to the namespace, and the namespace's `Commit()` publishes everything as one batch:
+
+```cpp
+studio.RegisterFunction("Open", [](Sprite &s) { /* ... */ });
+luna::ClassBuilder<Sprite> sprites = studio.RegisterClass<Sprite>("Sprite");
+sprites.Factory("new", [] { return Sprite{}; });
+sprites.Stage();         // nothing is published yet
+studio.Commit();         // publishes Open and Sprite in one batch
+```
+
+This is how a function and the class it takes register together, and how two classes that take each other as parameters register at all: a callable over a class that is not registered yet is refused unless the class is in the same batch (see [Classes and userdata](classes-and-userdata.md#registration-order)). `Stage()` on a class or enum made directly from the `BindingRegistry` has no namespace to go to, so it returns a failure that says to call `Commit()`; use `registry.BeginBatch()` when the entries are global.
 
 ## Constants
 
@@ -123,13 +136,13 @@ Enum tables and enumerators are read-only to scripts: `Studio.Channel.Info = 5` 
 
 ## The `StableTypeKey`
 
-Classes and enums take a `luna::StableTypeKey`, a string that names the type independently of the C++ type's name or address:
+Classes and enums can take a `luna::StableTypeKey`, a string that names the type independently of the C++ type's name or address. It is optional:
 
 ```cpp
 luna::StableTypeKey("app.Sprite")
 ```
 
-It is stored with the class for tooling that wants an identity that survives a rename or a rebuild. If you do not need one, make it the same as the class name; an empty key defaults to the name.
+It is stored with the class for tooling that wants an identity that survives a rename or a rebuild. Leave it out (`RegisterClass<Sprite>("Sprite")`) and it defaults to the registered name.
 
 ---
 

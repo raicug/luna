@@ -45,7 +45,8 @@ Supported today:
 - **Classes.** Factories, methods, static methods, properties (with write hooks), fields, operators including generic-`for` iteration, class constants, single inheritance with `IsA`, and three ownership models.
 - **A coroutine scheduler.** A native `luna::Suspend(seconds)` yields the running script, including a coroutine the script made itself. `Spawn`, `Tick` and `Cancel` drive tasks from the host loop, a `Delegate` can start its function as a task, and `RegisterTaskLibrary` gives scripts `task.spawn`, `defer`, `delay`, `cancel` and `wait`.
 - **Signals and delegates.** A `Delegate` holds one script function. A `Signal` owns a list of handlers, fires them with isolation, and lets a script `:Wait()` for the next fire. A `ScriptSignal` is the dynamic version scripts make and use freely, with connection objects, `Once` and handlers that run as tasks.
-- **Limits.** `RequestInterrupt` from any thread, an optional safepoint budget, a memory ceiling, `Sandbox()`, and bindings a script cannot rewrite.
+- **Limits.** `RequestInterrupt` from any thread, an optional safepoint budget, a memory ceiling, `Sandbox()` or `StateOptions::Sandbox`, and bindings a script cannot rewrite.
+- **Modules.** `SetModuleLoader` gives scripts a `require` that runs each module once and caches its value; `DirectoryLoader` reads modules from a folder without letting a script leave it.
 - **Reflection.** `Symbols()`, immutable `ReflectionSnapshot`s, and generated `.d.luau` definitions.
 - **Transactional registration.** `Commit()` validates the whole batch first, then links under a protected call. A failure after linking began is rolled back, so a rejected commit publishes nothing.
 

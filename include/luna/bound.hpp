@@ -650,23 +650,29 @@ public:
   }
 
   NamespaceBuilder RegisterNamespace(std::string_view Qualified);
+  // The key defaults to the name. Its Commit() publishes only this class.
   template <class T>
-  ClassBuilder<T> RegisterClass(std::string_view Name, StableTypeKey Key) {
+  ClassBuilder<T> RegisterClass(std::string_view Name,
+                                StableTypeKey Key = StableTypeKey("")) {
     detail::StagedClass Staged;
     Staged.Name = std::string(Name);
     Staged.StableKey = std::string(Key.Value());
-    return ClassBuilder<T>(*this, std::make_shared<detail::Batch>(),
-                           std::move(Staged));
+    return ClassBuilder<T>(*this, nullptr, std::move(Staged));
   }
 
   template <class E>
-  EnumBuilder<E> RegisterEnum(std::string_view Name, StableTypeKey Key) {
+  EnumBuilder<E> RegisterEnum(std::string_view Name,
+                              StableTypeKey Key = StableTypeKey("")) {
     detail::StagedEnum Staged;
     Staged.Name = std::string(Name);
     Staged.StableKey = std::string(Key.Value());
-    return EnumBuilder<E>(*this, std::make_shared<detail::Batch>(),
-                          std::move(Staged));
+    return EnumBuilder<E>(*this, nullptr, std::move(Staged));
   }
+
+  // A builder whose Commit() publishes everything staged on it as one batch,
+  // all or nothing. Classes that take each other as parameters must arrive
+  // together this way. It is a namespace builder for the global scope.
+  NamespaceBuilder BeginBatch();
 
   template <class F>
   RegistrationResult
@@ -727,8 +733,11 @@ public:
     return Child;
   }
 
+  // The class publishes on its own Commit(), or with this namespace's Commit()
+  // once its Stage() has handed it over.
   template <class T>
-  ClassBuilder<T> RegisterClass(std::string_view Name, StableTypeKey Key) {
+  ClassBuilder<T> RegisterClass(std::string_view Name,
+                                StableTypeKey Key = StableTypeKey("")) {
     detail::StagedClass Staged;
     Staged.Name = Qualify(Name);
     Staged.StableKey = std::string(Key.Value());
@@ -736,7 +745,8 @@ public:
   }
 
   template <class E>
-  EnumBuilder<E> RegisterEnum(std::string_view Name, StableTypeKey Key) {
+  EnumBuilder<E> RegisterEnum(std::string_view Name,
+                              StableTypeKey Key = StableTypeKey("")) {
     detail::StagedEnum Staged;
     Staged.Name = Qualify(Name);
     Staged.StableKey = std::string(Key.Value());
@@ -755,6 +765,8 @@ public:
     return *this;
   }
 
+  // Publishes what was registered on this namespace and its child namespaces,
+  // and the classes and enums handed over with Stage(), as one batch.
   RegistrationResult Commit() {
     detail::Batch Staged = std::move(*Staged_);
     *Staged_ = detail::Batch();
@@ -783,6 +795,20 @@ BindingRegistry::RegisterNamespace(std::string_view Qualified) {
   return NamespaceBuilder(*this, std::string(Qualified));
 }
 
+inline NamespaceBuilder BindingRegistry::BeginBatch() {
+  return NamespaceBuilder(*this, std::string());
+}
+
+namespace detail {
+inline RegistrationResult NoBatchToStage(std::string_view Name) {
+  return RegistrationResult(ErrorDiagnostic(
+      ErrorCategory::Registration,
+      "'" + std::string(Name) +
+          "' was not registered through a namespace or a batch, so there is "
+          "nothing to stage it into; call Commit() instead"));
+}
+} // namespace detail
+
 template <class T> class ClassBuilder {
 public:
   ClassBuilder() = default;
@@ -790,9 +816,6 @@ public:
                detail::StagedClass Staged)
       : Batch_(std::move(Shared)), Registry_(Registry),
         Staged_(std::move(Staged)) {
-    if (!Batch_)
-      Batch_ = std::make_shared<detail::Batch>();
-
     Staged_.Token = static_cast<const void *>(&detail::TypeToken<T>);
   }
 
@@ -857,6 +880,23 @@ public:
     return *this;
   }
 
+  // A field whose writes run Policy's hook afterwards, like a Notify property.
+  template <class M, class Hook>
+  ClassBuilder &Field(std::string_view Name, M T::*Member,
+                      NotifyPolicy<Hook> Policy) {
+    return Property(
+        Name, [Member](const T &Self) -> M { return Self.*Member; },
+        [Member](T &Self, M Value) { Self.*Member = std::move(Value); },
+        std::move(Policy));
+  }
+
+  // A field scripts can read but not write.
+  template <class M>
+  ClassBuilder &ReadOnlyField(std::string_view Name, M T::*Member) {
+    return Property(Name,
+                    [Member](const T &Self) -> M { return Self.*Member; });
+  }
+
   template <class M> ClassBuilder &Field(std::string_view Name, M T::*Member) {
     detail::StagedField Staged;
     Staged.Name = std::string(Name);
@@ -913,15 +953,28 @@ public:
     return *this;
   }
 
+  // Publishes this class, and nothing else staged on its namespace.
   RegistrationResult Commit() {
     if (Staged_.StableKey.empty())
       Staged_.StableKey = Staged_.Name;
 
+    detail::Batch Published;
+    Published.Classes.push_back(std::move(Staged_));
+    Staged_ = detail::StagedClass{};
+    return Registry_.CommitBatch(std::move(Published));
+  }
+
+  // Hands this class to the namespace or batch it came from, to be published
+  // by that builder's Commit(). Fails for a class registered on the registry
+  // directly, which has nowhere to go.
+  RegistrationResult Stage() {
+    if (!Batch_)
+      return detail::NoBatchToStage(Staged_.Name);
+    if (Staged_.StableKey.empty())
+      Staged_.StableKey = Staged_.Name;
     Batch_->Classes.push_back(std::move(Staged_));
     Staged_ = detail::StagedClass{};
-    detail::Batch Published = std::move(*Batch_);
-    *Batch_ = detail::Batch();
-    return Registry_.CommitBatch(std::move(Published));
+    return RegistrationResult();
   }
 
 private:
@@ -987,10 +1040,7 @@ public:
   EnumBuilder(BindingRegistry Registry, std::shared_ptr<detail::Batch> Shared,
               detail::StagedEnum Staged)
       : Batch_(std::move(Shared)), Registry_(Registry),
-        Staged_(std::move(Staged)) {
-    if (!Batch_)
-      Batch_ = std::make_shared<detail::Batch>();
-  }
+        Staged_(std::move(Staged)) {}
 
   EnumBuilder &Value(std::string_view Name, E Value) {
     detail::StagedEnumValue Entry;
@@ -1011,14 +1061,26 @@ public:
     return *this;
   }
 
+  // Publishes this enum, and nothing else staged on its namespace.
   RegistrationResult Commit() {
+    if (Staged_.StableKey.empty())
+      Staged_.StableKey = Staged_.Name;
+    detail::Batch Published;
+    Published.Enums.push_back(std::move(Staged_));
+    Staged_ = detail::StagedEnum{};
+    return Registry_.CommitBatch(std::move(Published));
+  }
+
+  // Hands this enum to the namespace or batch it came from; see
+  // ClassBuilder::Stage.
+  RegistrationResult Stage() {
+    if (!Batch_)
+      return detail::NoBatchToStage(Staged_.Name);
     if (Staged_.StableKey.empty())
       Staged_.StableKey = Staged_.Name;
     Batch_->Enums.push_back(std::move(Staged_));
     Staged_ = detail::StagedEnum{};
-    detail::Batch Published = std::move(*Batch_);
-    *Batch_ = detail::Batch();
-    return Registry_.CommitBatch(std::move(Published));
+    return RegistrationResult();
   }
 
 private:

@@ -6,21 +6,31 @@ Every fallible operation returns a value you can inspect. Nothing in the public 
 
 | Type | Returned by |
 | --- | --- |
-| `RegistrationResult` | `Register`, `RegisterFunction`, `RegisterValue`, every builder's `Commit()` |
-| `ExecutionResult` | `Execute`, `Chunk::Call` |
+| `RegistrationResult` | `Register`, `RegisterFunction`, `RegisterValue`, every builder's `Commit()` and `Stage()`, `SetModuleLoader` |
+| `ExecutionResult` | `Execute`, `ExecuteFile`, `Chunk::Call` |
 | `DelegateCallResult` | `Delegate::Invoke` |
 | `TaskFailure` | `StateOptions::OnTaskError` |
 | `FireReport` | `Signal::Fire` |
 
 ```cpp
-const luna::ExecutionResult result = state.Execute(source);
-if (!result.IsSuccess()) {
-  const luna::ErrorDiagnostic *error = result.Diagnostic();
-  std::printf("%s\n", error->Where().c_str());
-}
+const luna::ExecutionResult result = state.Execute(source, "boot.luau");
+if (!result)
+  std::printf("%s\n", result.Message().c_str());   // boot.luau:3: ...
 ```
 
-`IsSuccess()` is true when `Diagnostic()` is `nullptr`. `ExecutionResult` adds `IsInterrupted()` and `IsPending()` (a success whose script is parked on a signal).
+| Member | Meaning |
+| --- | --- |
+| `IsSuccess()`, `explicit operator bool` | Whether it worked |
+| `Message()` | The failure as `chunk:line: message` (the diagnostic's `Where()`), or an empty string on success |
+| `Diagnostic()` | The full `ErrorDiagnostic`, or `nullptr` on success |
+
+`RegistrationResult`, `ExecutionResult` and `Outcome<T>` all have these. `ExecutionResult` adds `IsInterrupted()` and `IsPending()` (a success whose script is parked on a signal).
+
+Results and diagnostics also write to a `std::ostream`: a diagnostic writes its `Where()`, and a result writes `ok` or its `Message()`:
+
+```cpp
+std::cerr << state.Bindings().Register("F", f) << '\n';   // "ok"
+```
 
 ## ErrorDiagnostic
 

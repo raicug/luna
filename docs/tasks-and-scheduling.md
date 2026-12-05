@@ -13,8 +13,9 @@ Every script runs as a **task**: a Luau coroutine owned by the state's scheduler
 
 | Call | Behaviour |
 | --- | --- |
-| `Execute(source)` | Runs to completion. Advances the clock itself, so a script that waits still finishes. Returns the script's result. |
-| `Spawn(source)` | Starts a task and returns its handle at its **first suspension**. The host must call `Tick`. Returns 0 if the source does not compile. |
+| `Execute(source[, name])` | Runs to completion. Advances the clock itself, so a script that waits still finishes. Returns the script's result. |
+| `ExecuteFile(path)` | Reads the file and runs it like `Execute`, named by its path. A file that cannot be read is a `Compile` failure saying `cannot read '<path>'`. |
+| `Spawn(source[, name])` | Starts a task and returns its handle at its **first suspension**. The host must call `Tick`. Returns 0 if the source does not compile. |
 | `Load(source, name)` then `Chunk::Call(args)` | Compiles once, runs many times. A chunk that waits carries on from `Tick`. |
 | `Tick(dt)` | Advances the clock by `dt` seconds and resumes every due task. |
 | `Cancel(handle)` | Drops a task. Returns false if it is not running. |
@@ -24,6 +25,15 @@ Every script runs as a **task**: a Luau coroutine owned by the state's scheduler
 const std::uint64_t handle = state.Spawn("for i = 1, 3 do wait(1) print(i) end");
 for (int frame = 0; frame < 200; ++frame)
   state.Tick(1.0 / 60.0);
+```
+
+The optional `name` is what errors and tracebacks call the chunk, so a failure reads `boot.luau:3: ...` instead of `luna:3: ...`:
+
+```cpp
+const luna::ExecutionResult result = state.Execute(source, "boot.luau");
+if (!result)
+  std::cerr << result << '
+';   // boot.luau:3: attempt to call a nil value
 ```
 
 ### Execute and the clock
@@ -169,6 +179,39 @@ print(f(6, 7))   --> 42
 ```
 
 Passing an `OwnedValue::Instance` of a class that is not registered fails the call with `not registered`, and does not throw.
+
+## Modules
+
+`SetModuleLoader` gives scripts a `require`. The loader turns a module name into source, or returns nothing when there is no such module:
+
+```cpp
+state.SetModuleLoader(luna::DirectoryLoader("scripts"));
+```
+
+```lua
+local menu = require("ui/menu")   -- scripts/ui/menu.luau
+```
+
+`DirectoryLoader(root)` tries `root/<name>.luau`, `root/<name>.lua` and `root/<name>/init.luau`, in that order. A leading `./` is ignored, and an absolute path, a backslash or a `..` segment finds nothing. Any callable with the `ModuleLoader` signature works, so modules can come from an archive, a map or the network:
+
+```cpp
+state.SetModuleLoader([](std::string_view name) -> std::optional<std::string> {
+  if (name == "config")
+    return "return { volume = 0.5 }";
+  return std::nullopt;
+});
+```
+
+How `require` behaves:
+
+- A module runs **once**. Every later `require` of the same name returns the value it returned, so modules can share state.
+- The module body runs in the task of the first script that requires it, so it may `wait`. If another task requires it meanwhile, that task waits for the body to finish and gets the same value.
+- A module must return exactly one value that is not `nil`.
+- A module that requires itself, directly or through others, is an error: `module 'a' requires itself`.
+- Errors name the module: a module's runtime and compile errors read `ui/menu:4: ...`, a missing module is `module 'x' was not found`, and an exception the loader throws becomes the script's error.
+- Names are passed to the loader exactly as written. Relative names are relative to the loader's root, not to the requiring script.
+
+Calling `SetModuleLoader` again replaces the loader and keeps the modules already loaded. `require` also appears in `Symbols()` and the generated definitions.
 
 ## Failures in background tasks
 

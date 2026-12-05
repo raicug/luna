@@ -31,6 +31,7 @@ How luna is put together behind the public headers. Read this when you are chang
 | `src/userdata.cpp` | Instances and the metamethods behind a class |
 | `src/convert.cpp` | `OwnedValue` and `ArgumentPack` implementations |
 | `src/state.cpp` | The scheduler, `Chunk`, hooks and the guarded call |
+| `src/state.cpp` (modules) | `SetModuleLoader`, `DirectoryLoader`: `require` is a Luau closure over a host `load` function, so a module body runs in the requiring task |
 | `src/tasklib.cpp` | `RegisterTaskLibrary`: `task.*` on top of `StartTask` |
 | `src/signals.cpp` | `ScriptSignal`, `ScriptConnection`, `RegisterScriptSignals` |
 | `src/docs.cpp` | `.d.luau` generation |
@@ -86,9 +87,9 @@ Inheritance copies the base's members, setters and metamethods into the derived 
 
 **2. Mark.** `Model::Mark()` records the sizes of the symbol list, the class list and the lifetimes.
 
-**3. Link, under a guard.** The batch is linked inside `RunGuarded`, a `lua_pcall` through a closure made at start-up (so even setting up the call cannot run out of memory). Class tables are unlocked first. Linking creates classes, installs members, operators and constants, links functions, constants and enums, and last runs `RegisterValue` factories. **Every write is logged**: before a table slot changes, `RememberSlot` records what was there; overload lists, symbol edits, base edges, aliases, namespaces and class lifetimes are logged by the model.
+**3. Link, under a guard.** The batch is linked inside `RunGuarded`, a `lua_pcall` through a closure made at start-up (so even setting up the call cannot run out of memory). Class tables are unlocked first, and when `StateOptions::Sandbox` is set so are the globals and the tables directly in them, with safeenv off. Linking creates classes, installs members, operators and constants, links functions, constants and enums, and last runs `RegisterValue` factories. **Every write is logged**: before a table slot changes, `RememberSlot` records what was there; overload lists, symbol edits, base edges, aliases, namespaces and class lifetimes are logged by the model.
 
-**4. Seal or roll back.** On success the log is dropped. On a failure, whether a Lua error or an ordinary one such as a factory that returns nothing, the log is replayed newest first: slots restored, symbols and overload lists truncated, classes this batch created removed. The memory limit is lifted for this and a full collection run afterwards. The class tables are then locked again.
+**4. Seal or roll back.** On success the log is dropped. On a failure, whether a Lua error or an ordinary one such as a factory that returns nothing, the log is replayed newest first: slots restored, symbols and overload lists truncated, classes this batch created removed. The memory limit is lifted for this and a full collection run afterwards. The class tables are then locked again, and a sandboxed state gets `luaL_sandbox` again, after a success and after a rollback alike.
 
 A Lua error inside the guard comes back as `registration failed: ...`, so `Commit` never throws.
 

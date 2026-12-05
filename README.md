@@ -12,7 +12,10 @@ scripts against them. Scripts can wait without blocking a thread.
 - **Staged registration.** Builders append plain data; `Commit()` validates the
   whole batch before anything is linked, and a failure after linking began (a
   value factory that fails, running out of memory) is undone, so a rejected
-  commit publishes nothing. `Commit()` returns a result and never throws.
+  commit publishes nothing. `Commit()` returns a result and never throws. Each
+  builder publishes only what it holds; `Stage()` groups several into one batch.
+- **Modules.** `State::SetModuleLoader` gives scripts `require`, with each module
+  run once and cached. `luna::DirectoryLoader(root)` reads them from a folder.
 - **A task library.** `task.spawn`, `defer`, `delay`, `cancel` and `wait`, built on the
   scheduler, with `wait` working inside coroutines a script makes itself.
 - **Coroutine scheduler.** A native `luna::Suspend(seconds)` yields the running
@@ -24,6 +27,10 @@ scripts against them. Scripts can wait without blocking a thread.
   fire instead of polling for changes.
 - **Limits on request.** `StateOptions` sets an instruction budget, a memory
   ceiling, and whether to strip the unsafe libraries or sandbox the globals.
+  `StateOptions::Sandbox` locks scripts out of the globals and still lets the
+  host register at any time.
+- **Readable errors.** `Execute(source, "name")` and `ExecuteFile(path)` name the
+  chunk in errors, and every result has `Message()` and prints to a stream.
 - **Native properties and write hooks.** `PropertyPolicy::Notify` runs after a
   successful write, so no wrapper is needed to observe changes.
 - **Safe boundary.** Host exceptions become Luau errors a script can `pcall`, and
@@ -77,8 +84,7 @@ template <> struct luna::RegisteredClassTrait<Sprite> : std::true_type {};
 
 luna::State state;
 
-luna::ClassBuilder<Sprite> Sprites = state.Bindings().RegisterClass<Sprite>(
-    "Sprite", luna::StableTypeKey("app.Sprite"));
+luna::ClassBuilder<Sprite> Sprites = state.Bindings().RegisterClass<Sprite>("Sprite");
 
 Sprites.Factory("new", [](std::string Name) { return Sprite{Name}; });
 Sprites.Field("Name", &Sprite::Name);
@@ -127,12 +133,12 @@ raises an error naming the call instead of returning nothing. A container of
 
 ```cpp
 luna::ClassBuilder<Widget> Widgets =
-    state.Bindings().RegisterClass<Widget>("Widget", "app.Widget");
+    state.Bindings().RegisterClass<Widget>("Widget");
 Widgets.Field("Visible", &Widget::Visible);
 Widgets.Commit();
 
 luna::ClassBuilder<Sprite> Sprites =
-    state.Bindings().RegisterClass<Sprite>("Sprite", "app.Sprite");
+    state.Bindings().RegisterClass<Sprite>("Sprite");
 Sprites.BaseOf<Widget>("Widget");          // the base must be registered first
 Sprites.Method("Destroy", [](Sprite &Self) { Self.Visible = false; });
 Sprites.Commit();
@@ -179,14 +185,18 @@ such a name is left out).
 ### Limits
 
 ```cpp
-luna::State state{luna::StateOptions{
-    /*InstructionBudget=*/50'000'000,
-    /*MemoryLimitBytes=*/64u << 20,
-    /*StripUnsafeLibs=*/true}};
+luna::StateOptions Options;
+Options.InstructionBudget = 50'000'000;
+Options.MemoryLimitBytes = 64u << 20;
+Options.StripUnsafeLibs = true;
+Options.Sandbox = true;        // scripts cannot write globals; commits still work
+luna::State state{Options};
 
-state.Sandbox();               // after every commit: registration writes globals
 double Used = state.MemoryUsed();
 ```
+
+`state.Sandbox()` is the one-shot form: it locks the globals for good, so call it
+after the last commit.
 
 `RequestInterrupt` works with the default options: Luau calls the state's interrupt
 hook at every safepoint (loop back edges, calls and returns), and the hook raises
