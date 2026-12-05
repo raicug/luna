@@ -70,7 +70,7 @@ Sets `io`, `package` and `debug` to `nil`. `os` stays, because Luau's `os` is on
 
 ## Sandboxing
 
-`state.Sandbox()` makes the globals and the standard library read-only. Do it after every registration, because registering writes globals and is refused once they are locked:
+`state.Sandbox()` makes the globals and the standard library read-only. Do it after every registration, because registering writes globals and is refused once they are locked. To keep registering after scripts are locked out, use `StateOptions::Sandbox` instead (see [State and lifetime](state-and-lifetime.md#sandboxing)):
 
 ```cpp
 registry.Register("Seven", [] { return 7.0; });
@@ -89,7 +89,11 @@ A script can reach the tables behind what you registered, so luna locks them:
 | The class table (`Studio.Sprite`) and the tables behind it | Read-only |
 | Enum tables and enumerator objects | Read-only |
 
-The host can still extend a class in a later commit. luna lifts the lock for the commit and restores it afterwards. Namespace tables are covered by `Sandbox()`, not by this.
+The host can still extend a class in a later commit. luna lifts the lock for the commit and restores it afterwards. Namespace tables are covered by `Sandbox()` or `StateOptions::Sandbox`, not by this.
+
+## Modules
+
+`require` only exists once the host calls `SetModuleLoader`, and it only finds what the loader returns. `luna::DirectoryLoader(root)` refuses absolute paths, backslashes and `..` segments, so a script cannot read files outside `root`. See [Tasks and scheduling](tasks-and-scheduling.md#modules).
 
 ## Borrowed pointers
 

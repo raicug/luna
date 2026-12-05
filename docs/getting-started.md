@@ -40,7 +40,7 @@ Link the program to `luna::luna` and nothing else. The standard Luau libraries (
 
 ## A larger one
 
-A namespace, an enum and a class stage into one batch and publish together when the batch commits.
+A namespace with a constant, an enum and a class, and a script that waits.
 
 ```cpp
 #include <luna/luna.hpp>
@@ -71,15 +71,13 @@ int main() {
   luna::NamespaceBuilder studio = registry.RegisterNamespace("Studio");
   studio.RegisterConstant("Version", "0.1.0");
 
-  luna::EnumBuilder<Channel> channels = studio.RegisterEnum<Channel>(
-      "Channel", luna::StableTypeKey("app.Channel"));
+  luna::EnumBuilder<Channel> channels = studio.RegisterEnum<Channel>("Channel");
   channels.Value("Debug", Channel::Debug)
       .Value("Info", Channel::Info)
       .Alias("Default", "Info");
   channels.Commit();
 
-  luna::ClassBuilder<Sprite> sprites = studio.RegisterClass<Sprite>(
-      "Sprite", luna::StableTypeKey("app.Sprite"));
+  luna::ClassBuilder<Sprite> sprites = studio.RegisterClass<Sprite>("Sprite");
   sprites.Factory("new", [](double w, double h) { return Sprite{w, h}; })
       .Method("Area", &Sprite::Area)
       .Property("Width", [](const Sprite &s) { return s.Width; },
@@ -88,10 +86,11 @@ int main() {
                     [](Sprite &s, std::string_view) { ++s.Writes; }))
       .Operator(luna::ClassOperator::ToText, &Sprite::ToText);
   const luna::RegistrationResult committed = sprites.Commit();
-  if (!committed.IsSuccess()) {
-    std::printf("%s\n", committed.Diagnostic()->Message().c_str());
+  if (!committed) {
+    std::printf("%s\n", committed.Message().c_str());
     return 1;
   }
+  studio.Commit();   // the rest of the namespace: the Version constant
 
   registry.RegisterFunction("wait", [](double seconds) { luna::Suspend(seconds); });
   registry.RegisterFunction("print", [](luna::ArgumentPack args) {
@@ -106,17 +105,18 @@ int main() {
     print(tostring(s) .. " area " .. s:Area() .. " channel " .. Studio.Channel.Default)
     wait(0.5)
     print("resumed")
-  )");
-  if (!result.IsSuccess())
-    std::printf("%s\n", result.Diagnostic()->Message().c_str());
-  return result.IsSuccess() ? 0 : 1;
+  )", "main.luau");
+  if (!result)
+    std::printf("%s\n", result.Message().c_str());   // main.luau:4: ...
+  return result ? 0 : 1;
 }
 ```
 
 Things to notice:
 
-- `studio.RegisterEnum` and `studio.RegisterClass` share the namespace's pending batch. The enum's `Commit()` publishes everything staged so far, and the class's `Commit()` publishes the rest.
-- `Commit()` returns a `RegistrationResult`. It never throws, and a refused commit leaves the VM untouched. See [Errors and results](errors-and-results.md).
+- Each builder publishes what it holds. The enum's and the class's `Commit()` publish only themselves, and `studio.Commit()` publishes what was registered on the namespace directly. To publish them all as one batch, call `Stage()` on the enum and the class instead and commit the namespace; see [Who publishes what](namespaces-constants-and-enums.md#who-publishes-what).
+- `Commit()` returns a `RegistrationResult`. It never throws, and a refused commit leaves the VM untouched. `Message()` is its error text, or empty on success. See [Errors and results](errors-and-results.md).
+- The second argument to `Execute` names the chunk in error messages.
 - `wait` calls `luna::Suspend`, which yields the running script. `Execute` drives the clock itself, so the script finishes. See [Tasks and scheduling](tasks-and-scheduling.md).
 - The `Notify` hook runs after a successful write, with the receiver and the property name.
 

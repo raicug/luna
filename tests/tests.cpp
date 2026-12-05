@@ -5,12 +5,15 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <thread>
 #include <stdexcept>
 #include <map>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -1258,7 +1261,7 @@ void TestUnregisteredClassRefused() {
   luna::ClassBuilder<Point> Points =
       Space.RegisterClass<Point>("Point", luna::StableTypeKey("t.rp.Point"));
   Points.Factory("new", [] { return Point{}; });
-  Check(Points.Commit().IsSuccess(),
+  Check(Points.Stage().IsSuccess() && Space.Commit().IsSuccess(),
         "a function and its class register together in one commit");
 
   Check(F.Run("assert(ns.get(ns.Point.new()) == 0)"),
@@ -1569,7 +1572,8 @@ void TestFailedCommitLeavesNothing() {
         Space.RegisterClass<Point>("Point", luna::StableTypeKey("t.rb.Point"));
     Points.Factory("new", [] { return Point{}; })
         .Method("Ghost", [](const Point &) { return 1; });
-    const luna::RegistrationResult Failed = Points.Commit();
+    Check(Points.Stage().IsSuccess(), "the class stages into its namespace");
+    const luna::RegistrationResult Failed = Space.Commit();
     Check(!Failed.IsSuccess(), "a commit whose value factory fails is refused");
     Check(F.State.Symbols().Size() == Before, "the symbol list is as it was");
     Check(F.Run("assert(rb == nil)"),
@@ -1583,7 +1587,7 @@ void TestFailedCommitLeavesNothing() {
         Space.RegisterClass<Point>("Point", luna::StableTypeKey("t.rb.Point"));
     Points.Factory("new", [] { return Point{}; })
         .Method("Real", [](const Point &) { return 2; });
-    Check(Points.Commit().IsSuccess(),
+    Check(Points.Stage().IsSuccess() && Space.Commit().IsSuccess(),
           "the same names register cleanly afterwards");
     Check(F.Run("local p = rb.Point.new()\n"
                 "assert(rb.keep() == 1 and p:Real() == 2)\n"
@@ -1600,7 +1604,8 @@ void TestFailedCommitLeavesNothing() {
     Points.Method("Extra", [](const Point &) { return 3; })
         .Operator(luna::ClassOperator::Length,
                   [](const Point &) { return 9.0; });
-    Check(!Points.Commit().IsSuccess(), "a failing extension is refused");
+    Check(Points.Stage().IsSuccess() && !Space.Commit().IsSuccess(),
+          "a failing extension is refused");
     Check(F.Run("local p = rb.Point.new()\n"
                 "assert(p.Extra == nil and p:Real() == 2)\n"
                 "assert(pcall(function() return #p end) == false)"),
@@ -2466,6 +2471,274 @@ void TestDelegateReturns() {
 
 } // namespace
 
+// require loads each module once, waits inside a module, and names its errors.
+void TestModules() {
+  Fixture F;
+  std::map<std::string, std::string> Sources = {
+      {"util", "return { double = function(x) return x * 2 end }"},
+      {"a", "return require('b')"},
+      {"b", "return require('a')"},
+      {"empty", "local x = 1"},
+      {"broken", "local x = 1\nerror('bad module')\nreturn x"},
+      {"syntax", "return +"},
+      {"slow", "wait(1)\nreturn { value = 5 }"},
+  };
+  int Loads = 0;
+  F.State.Bindings().Register("wait",
+                              [](double Seconds) { luna::Suspend(Seconds); });
+  Check(F.Run("assert(require == nil)"), "require is absent without a loader");
+  Check(F.State
+            .SetModuleLoader([&](std::string_view Name)
+                                 -> std::optional<std::string> {
+              ++Loads;
+              if (Name == "throws")
+                throw std::runtime_error("disk on fire");
+              const auto Found = Sources.find(std::string(Name));
+              if (Found == Sources.end())
+                return std::nullopt;
+              return Found->second;
+            })
+            .IsSuccess(),
+        "a module loader installs");
+  Check(F.Run("local u = require('util')\n"
+              "assert(u.double(4) == 8)\n"
+              "assert(require('util') == u)"),
+        "a module is loaded and its value is shared");
+  Check(Loads == 1, "a module is read once however often it is required");
+
+  std::string Message;
+  Check(!F.Run("require('a')", &Message) &&
+            Message.find("requires itself") != std::string::npos,
+        "a cycle is reported: " + Message);
+  Check(!F.Run("require('missing')", &Message) &&
+            Message.find("'missing' was not found") != std::string::npos,
+        "a missing module is reported: " + Message);
+  Check(!F.Run("require('empty')", &Message) &&
+            Message.find("exactly one value") != std::string::npos,
+        "a module that returns nothing is reported: " + Message);
+  Check(!F.Run("require('broken')", &Message) &&
+            Message.find("broken:2") != std::string::npos,
+        "a module's error names the module and line: " + Message);
+  Check(!F.Run("require('syntax')", &Message) &&
+            Message.find("syntax:1") != std::string::npos,
+        "a module that does not compile is reported: " + Message);
+  Check(!F.Run("require('throws')", &Message) &&
+            Message.find("disk on fire") != std::string::npos,
+        "a loader exception becomes the script's error: " + Message);
+  Check(!F.Run("require(5)", &Message) &&
+            Message.find("module name") != std::string::npos,
+        "a name that is not a string is refused: " + Message);
+  Check(F.Run("assert(require('util').double(1) == 2)"),
+        "require still works after failures");
+
+  Check(F.Run("assert(require('slow').value == 5)"),
+        "a module body may wait");
+  const int Before = Loads;
+  F.Run("Slow1, Slow2 = nil, nil");
+  Sources["slow2"] = "wait(1)\nreturn {}";
+  (void)F.State.Spawn("Slow1 = require('slow2')");
+  (void)F.State.Spawn("Slow2 = require('slow2')");
+  for (int Step = 0; Step < 4; ++Step)
+    F.State.Tick(1.0);
+  Check(F.Run("assert(Slow1 ~= nil and Slow1 == Slow2)"),
+        "two tasks requiring a module that waits share one result");
+  Check(Loads == Before + 1, "the second task waited instead of loading again");
+}
+
+void TestDirectoryLoader() {
+  namespace fs = std::filesystem;
+  const fs::path Root =
+      fs::temp_directory_path() /
+      ("luna-modules-" + std::to_string(std::chrono::steady_clock::now()
+                                            .time_since_epoch()
+                                            .count()));
+  fs::create_directories(Root / "ui");
+  fs::create_directories(Root / "lib");
+  std::ofstream(Root / "ui" / "menu.luau") << "return 'menu'";
+  std::ofstream(Root / "lib" / "init.luau") << "return 'lib'";
+  std::ofstream(Root / "old.lua") << "return 'old'";
+  std::ofstream(Root.parent_path() / "outside.luau") << "return 'outside'";
+
+  luna::ModuleLoader Loader = luna::DirectoryLoader(Root);
+  Check(Loader("ui/menu") == std::optional<std::string>("return 'menu'"),
+        "a nested module is found");
+  Check(Loader("./lib") == std::optional<std::string>("return 'lib'"),
+        "a folder's init.luau is found");
+  Check(Loader("old") == std::optional<std::string>("return 'old'"),
+        "a .lua file is found");
+  Check(!Loader("../outside"), "a path out of the root finds nothing");
+  Check(!Loader((Root.parent_path() / "outside").generic_string()),
+        "an absolute path finds nothing");
+  Check(!Loader("ui\\menu"), "a backslash finds nothing");
+  Check(!Loader("nothing"), "a missing module finds nothing");
+
+  Fixture F;
+  Check(F.State.SetModuleLoader(Loader).IsSuccess(),
+        "a directory loader installs");
+  Check(F.Run("assert(require('ui/menu') == 'menu')"),
+        "a script requires a module from a directory");
+
+  std::error_code Ignored;
+  fs::remove_all(Root, Ignored);
+  fs::remove(Root.parent_path() / "outside.luau", Ignored);
+}
+
+// Errors name the chunk they came from.
+void TestNamedChunks() {
+  luna::State State;
+  const luna::ExecutionResult Failed =
+      State.Execute("local x = 1\nerror('nope')", "boot.luau");
+  Check(!Failed && Failed.Message().find("boot.luau:2") != std::string::npos,
+        "an executed chunk's error carries its name: " + Failed.Message());
+
+  const std::filesystem::path File =
+      std::filesystem::temp_directory_path() / "luna-execute-file.luau";
+  std::ofstream(File) << "Ran = true\nerror('from file')";
+  const luna::ExecutionResult FromFile = State.ExecuteFile(File);
+  Check(!FromFile && FromFile.Message().find(File.generic_string() + ":2") !=
+                         std::string::npos,
+        "a file's error carries its path: " + FromFile.Message());
+  Check(State.Execute("assert(Ran == true)").IsSuccess(), "the file ran");
+  std::filesystem::remove(File);
+
+  const luna::ExecutionResult Missing =
+      State.ExecuteFile(std::filesystem::temp_directory_path() /
+                        "luna-no-such-file.luau");
+  Check(!Missing && Missing.Message().find("cannot read") != std::string::npos,
+        "a missing file is reported: " + Missing.Message());
+
+  std::string Reported;
+  luna::StateOptions Options;
+  Options.OnTaskError = [&](const luna::TaskFailure &Failure) {
+    Reported = Failure.Error.Where();
+  };
+  luna::State Spawner(Options);
+  (void)Spawner.Spawn("error('spawned')", "worker.luau");
+  Check(Reported.find("worker.luau:1") != std::string::npos,
+        "a spawned task's error carries its name: " + Reported);
+}
+
+// StateOptions::Sandbox locks the globals but leaves registration working.
+void TestSandboxOption() {
+  luna::StateOptions Options;
+  Options.Sandbox = true;
+  luna::State State(Options);
+  Check(State.Bindings().Register("Seven", [] { return 7; }).IsSuccess(),
+        "a sandboxed state accepts a registration");
+  Check(!State.Execute("_G.Injected = 1"), "scripts cannot write globals");
+  Check(!State.Execute("Injected = 1"), "nor assign one by name");
+  Check(!State.Execute("string.evil = 1"), "the libraries stay locked");
+
+  luna::NamespaceBuilder Late = State.Bindings().RegisterNamespace("Late");
+  Late.RegisterFunction("One", [] { return 1; });
+  Check(Late.Commit().IsSuccess(), "a commit after scripts have run works");
+  Check(State.Execute("assert(Seven() == 7 and Late.One() == 1)").IsSuccess(),
+        "both registrations are visible");
+  Check(!State.Execute("Late.Two = 2"), "a namespace is locked after commit");
+
+  luna::ClassBuilder<Point> Points = State.Bindings().RegisterClass<Point>("P");
+  Points.Factory("new", [] { return Point{}; }).Field("X", &Point::X);
+  Check(Points.Commit().IsSuccess(), "a class registers in a sandboxed state");
+  Check(State.Execute("local p = P.new() p.X = 3 assert(p.X == 3)")
+            .IsSuccess(),
+        "its instances are usable");
+
+  luna::NamespaceBuilder Broken = State.Bindings().RegisterNamespace("Bad");
+  Broken.RegisterValue("broken", []() -> Point * { return nullptr; });
+  Check(!Broken.Commit().IsSuccess(), "a failing commit is refused");
+  Check(!State.Execute("_G.Injected = 1") &&
+            State.Execute("assert(Bad == nil)").IsSuccess(),
+        "a failed commit leaves the globals locked and unchanged");
+
+  Check(State
+            .SetModuleLoader([](std::string_view) -> std::optional<std::string> {
+              return std::string("return 11");
+            })
+            .IsSuccess(),
+        "require installs in a sandboxed state");
+  Check(State.Execute("assert(require('x') == 11)").IsSuccess(),
+        "require works in a sandboxed state");
+  Check(!State.Execute("require = nil"), "require itself is locked");
+}
+
+void TestResultHelpers() {
+  luna::State State;
+  const luna::RegistrationResult Ok = State.Bindings().Register("F", [] {});
+  std::ostringstream Text;
+  Text << Ok;
+  Check(Ok && Ok.Message().empty() && Text.str() == "ok",
+        "a success has no message and prints ok");
+
+  const luna::ExecutionResult Failed = State.Execute("error('x')", "m");
+  std::ostringstream Printed;
+  Printed << Failed;
+  Check(!Failed && Failed.Message() == Printed.str() &&
+            Failed.Message().find("m:1") != std::string::npos,
+        "a failure prints its located message: " + Failed.Message());
+
+  const luna::Outcome<double> Missing = State.Get<double>("Nowhere");
+  Check(!Missing && !Missing.Message().empty(),
+        "an outcome carries its message too");
+  std::ostringstream Diagnostic;
+  Diagnostic << *Failed.Diagnostic();
+  Check(Diagnostic.str() == Failed.Message(), "a diagnostic prints the same");
+}
+
+void TestBuilderConveniences() {
+  Fixture F;
+  luna::BindingRegistry Registry = F.State.Bindings();
+
+  int Notified = 0;
+  luna::ClassBuilder<Point> Points = Registry.RegisterClass<Point>("Point");
+  Points.Factory("new", [] { return Point{}; })
+      .Field("X", &Point::X,
+             luna::PropertyPolicy::Notify(
+                 [&](Point &Self, std::string_view Name) {
+                   ++Notified;
+                   Self.Sets = Name == "X" ? Self.Sets + 1 : Self.Sets;
+                 }))
+      .ReadOnlyField("Sets", &Point::Sets);
+  Check(Points.Commit().IsSuccess(), "a class registers without a key");
+  Check(F.Run("local p = Point.new()\n"
+              "p.X = 4\n"
+              "assert(p.X == 4 and p.Sets == 1)"),
+        "a notifying field writes and then runs its hook");
+  Check(Notified == 1, "the hook ran once");
+  std::string Message;
+  Check(!F.Run("Point.new().Sets = 3", &Message),
+        "a read-only field refuses a write: " + Message);
+
+  luna::NamespaceBuilder Space = Registry.RegisterNamespace("Own");
+  Space.RegisterFunction("Later", [] { return 1; });
+  luna::ClassBuilder<Bag> Bags = Space.RegisterClass<Bag>("Bag");
+  Bags.Factory("new", [] { return Bag{}; });
+  Check(Bags.Commit().IsSuccess(), "a namespaced class commits on its own");
+  Check(F.Run("assert(Own.Bag.new() ~= nil and Own.Later == nil)"),
+        "a class's commit does not publish the rest of its namespace");
+  Check(Space.Commit().IsSuccess() && F.Run("assert(Own.Later() == 1)"),
+        "the namespace's own commit publishes the rest");
+
+  luna::ClassBuilder<Lazy> Loose = Registry.RegisterClass<Lazy>("Loose");
+  const luna::RegistrationResult Nowhere = Loose.Stage();
+  Check(!Nowhere && Nowhere.Message().find("Commit()") != std::string::npos,
+        "staging a class with no namespace is refused: " + Nowhere.Message());
+
+  luna::NamespaceBuilder Together = Registry.BeginBatch();
+  Together.RegisterFunction("Make", [] { return Root{}; });
+  luna::ClassBuilder<Root> Roots = Together.RegisterClass<Root>("Root");
+  Roots.Method("Doubled", &Root::Doubled);
+  enum class Mode : int { On = 1 };
+  luna::EnumBuilder<Mode> Modes = Together.RegisterEnum<Mode>("Mode");
+  Modes.Value("On", Mode::On);
+  Check(Roots.Stage().IsSuccess() && Modes.Stage().IsSuccess(),
+        "a class and an enum stage into a batch");
+  Check(F.Run("assert(Root == nil and Mode == nil)"),
+        "nothing staged is visible before the batch commits");
+  Check(Together.Commit().IsSuccess() &&
+            F.Run("assert(Make():Doubled() == 2 and Mode.On == 1)"),
+        "the batch publishes its function, class and enum together");
+}
+
 int main() {
   // Unbuffered, so the last line printed survives a crash.
   std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -2528,6 +2801,12 @@ int main() {
   TestInspectingValues();
   TestHostAccess();
   TestDelegateReturns();
+  TestModules();
+  TestDirectoryLoader();
+  TestNamedChunks();
+  TestSandboxOption();
+  TestResultHelpers();
+  TestBuilderConveniences();
   std::printf("\n%d checks, %d failure%s\n", Cases, Failures,
               Failures == 1 ? "" : "s");
   return Failures == 0 ? 0 : 1;

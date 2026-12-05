@@ -103,6 +103,9 @@ struct Runtime {
   std::uint64_t NextId = 1;
   bool HasRunning = false;
   std::size_t RunningIndex = 0;
+  // What require reads modules through, and whether require is installed.
+  ModuleLoader Modules;
+  bool RequireInstalled = false;
   explicit Runtime(State *InOwner) : Owner(InOwner), World(nullptr) {}
 
   ~Runtime() {

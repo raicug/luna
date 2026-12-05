@@ -118,11 +118,14 @@ int main() {
       });
 
   const luna::RegistrationResult Committed = Sprites.Commit();
-  if (!Committed.IsSuccess()) {
-    std::printf("Sprite failed: %s\n",
-                Committed.Diagnostic()
-                    ? Committed.Diagnostic()->Message().c_str()
-                    : "?");
+  if (!Committed) {
+    std::printf("Sprite failed: %s\n", Committed.Message().c_str());
+    return 1;
+  }
+  // The enum and the class published themselves; this publishes the rest of
+  // the namespace (the Version constant).
+  if (const luna::RegistrationResult Rest = Studio.Commit(); !Rest) {
+    std::printf("Studio failed: %s\n", Rest.Message().c_str());
     return 1;
   }
 
