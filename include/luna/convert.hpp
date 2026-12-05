@@ -43,7 +43,9 @@ struct Object {
   void *Pointer;
   void (*Destroy)(void *);
   void *Control;
-  std::shared_ptr<void> *Shared;
+  // Held in place rather than behind a pointer, so a shared instance costs one
+  // allocation (the userdata) instead of two. Empty unless Tag is Shared.
+  std::shared_ptr<void> Shared;
 };
 
 inline thread_local bool SuspensionRequested = false;

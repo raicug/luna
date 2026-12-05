@@ -112,6 +112,16 @@ private:
   std::deque<ClassInfo> Classes;
   std::unordered_map<std::string_view, TypeId> ByName;
   std::unordered_map<const void *, TypeId> ByToken;
+  struct TokenSlot {
+    const void *Token = nullptr;
+    TypeId Id = NoType;
+  };
+  static constexpr std::size_t kTokenCacheSize = 16;
+  mutable TokenSlot TokenCache[kTokenCacheSize]{};
+  static std::size_t TokenSlotOf(const void *Token) noexcept {
+    const auto Bits = reinterpret_cast<std::uintptr_t>(Token);
+    return (Bits ^ (Bits >> 4) ^ (Bits >> 8)) & (kTokenCacheSize - 1);
+  }
   struct PendingSymbol {
     std::string Qualified;
     SymbolKind Kind = SymbolKind::None;

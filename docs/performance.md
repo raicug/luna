@@ -44,7 +44,7 @@ A bound property read is a metamethod call, so it is compared against a Luau met
 
 | Cost | Why |
 | --- | --- |
-| Building a table result | Each field is a `lua_setfield`; each instance is a userdata allocation |
+| Building a table result | Each field is a raw table write; each instance is one userdata allocation, with a shared holder stored inside it |
 | An overloaded call | The candidate checks run first, and then the winner reads its arguments again |
 | A thrown exception | Caught at the boundary and rethrown as a Luau error; keep it for real errors |
 | A traceback | Computed once for an error that reaches the host, never for one a script catches |
