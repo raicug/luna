@@ -46,8 +46,11 @@ library the same way any host does.
 
 ## Build
 
-Requires MSVC (C++20) and CMake 3.20+. Luau is fetched automatically; point
-`LUNA_LUAU_SOURCE` at a local tree to use it instead.
+Requires a C++20 compiler and CMake 3.20+. CI builds and tests every commit
+with MSVC on Windows and with GCC and Clang on Linux, including AddressSanitizer,
+UndefinedBehaviorSanitizer and ThreadSanitizer builds. macOS is not tested. Luau
+is fetched automatically; point `LUNA_LUAU_SOURCE` at a local tree to use it
+instead. See [Setup](docs/setup.md) for adding luna to your own project.
 
 ```powershell
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLUNA_BUILD_TESTING=ON -DLUNA_BUILD_APP=ON -DLUNA_BUILD_BENCH=ON
