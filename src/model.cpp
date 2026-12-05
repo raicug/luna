@@ -51,8 +51,14 @@ void Model::Release() noexcept {
 TypeId Model::ClassIdForToken(const void *Token) const noexcept {
   if (!Token)
     return NoType;
+  TokenSlot &Slot = TokenCache[TokenSlotOf(Token)];
+  if (Slot.Token == Token)
+    return Slot.Id;
   const auto Found = ByToken.find(Token);
-  return Found == ByToken.end() ? NoType : Found->second;
+  if (Found == ByToken.end())
+    return NoType;
+  Slot = TokenSlot{Token, Found->second};
+  return Found->second;
 }
 
 const ClassInfo *Model::Class(TypeId Id) const noexcept {
@@ -460,8 +466,11 @@ void Model::Rollback(const Checkpoint &Before) {
       ByName.erase(Alias);
     ByName.erase(std::string_view(Doomed.Name));
     const auto Token = ByToken.find(Doomed.Token);
-    if (Token != ByToken.end() && Token->second == Doomed.Id)
+    if (Token != ByToken.end() && Token->second == Doomed.Id) {
       ByToken.erase(Token);
+      for (TokenSlot &Slot : TokenCache)
+        Slot = TokenSlot{};
+    }
     Classes.pop_back();
   }
 

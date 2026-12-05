@@ -19,32 +19,31 @@ void DestroyObject(void *Memory) {
     return;
 
   Instance->Magic = 0;
-  switch (static_cast<ObjectTag>(Instance->Tag)) {
-  case ObjectTag::Owned:
-    if (Instance->Destroy)
-      Instance->Destroy(Instance->Pointer);
-    break;
-  case ObjectTag::Shared:
-    delete Instance->Shared;
-    break;
-  case ObjectTag::Borrowed:
-    break;
-  }
+  if (static_cast<ObjectTag>(Instance->Tag) == ObjectTag::Owned &&
+      Instance->Destroy)
+    Instance->Destroy(Instance->Pointer);
+  // Releases the shared holder, if any; the other members are trivial.
+  Instance->~Object();
 }
 
-Object *NewObject(lua_State *L, TypeId ClassId, ObjectTag Tag) {
+// The caller already resolved the class, so the model is not consulted again.
+Object *NewObject(lua_State *L, const ClassInfo &Info, ObjectTag Tag) {
   void *Memory = lua_newuserdatadtor(L, sizeof(Object), &DestroyObject);
   auto *Instance = new (Memory) Object{};
   Instance->Magic = kObjectMagic;
-  Instance->ClassId = ClassId;
+  Instance->ClassId = Info.Id;
   Instance->Tag = static_cast<std::uint8_t>(Tag);
-  Model *World = ModelFromLua(L);
-  const ClassInfo *Info = World ? World->Class(ClassId) : nullptr;
-  if (Info && Info->MetatableRef != LUA_NOREF) {
-    lua_rawgeti(L, LUA_REGISTRYINDEX, Info->MetatableRef);
+  if (Info.MetatableRef != LUA_NOREF) {
+    lua_rawgeti(L, LUA_REGISTRYINDEX, Info.MetatableRef);
     lua_setmetatable(L, -2);
   }
   return Instance;
+}
+
+// The class registered for a type token, or null.
+const ClassInfo *ClassForToken(lua_State *L, const void *TypeToken) {
+  Model *World = ModelFromLua(L);
+  return World ? World->Class(World->ClassIdForToken(TypeToken)) : nullptr;
 }
 
 const char *NameOfClass(lua_State *L, TypeId ClassId) {
@@ -180,28 +179,25 @@ bool StoreSharedPointer(lua_State *L, int Index, TypeId ClassId,
   }
 
   // Aliasing keeps the control block while pointing at the requested subobject.
-  Out = std::shared_ptr<void>(*Instance->Shared, Pointer);
+  Out = std::shared_ptr<void>(Instance->Shared, Pointer);
   return true;
 }
 
 bool PushBorrowedInstance(lua_State *L, const void *TypeToken, void *Subject,
                           const void *LifetimeControl) {
-  Model *World = ModelFromLua(L);
-  if (!World || !Subject)
+  if (!Subject)
     return false;
-
-  const TypeId ClassId = World->ClassIdForToken(TypeToken);
-  if (ClassId == NoType)
+  const ClassInfo *Info = ClassForToken(L, TypeToken);
+  if (!Info)
     return false;
 
   // A pointer that arrives with no handle of its own takes its class's, if the
   // class was registered with one.
-  const ClassInfo *Info = World->Class(ClassId);
   void *Control = const_cast<void *>(LifetimeControl);
-  if (!Control && Info && Info->Lifetime)
+  if (!Control && Info->Lifetime)
     Control = Info->Lifetime.get();
 
-  Object *Instance = NewObject(L, ClassId, ObjectTag::Borrowed);
+  Object *Instance = NewObject(L, *Info, ObjectTag::Borrowed);
   Instance->Pointer = Subject;
   Instance->Control = Control;
   return true;
@@ -209,34 +205,29 @@ bool PushBorrowedInstance(lua_State *L, const void *TypeToken, void *Subject,
 
 bool PushSharedInstance(lua_State *L, const void *TypeToken,
                         std::shared_ptr<void> Subject) {
-  Model *World = ModelFromLua(L);
-  if (!World || !Subject)
+  if (!Subject)
+    return false;
+  const ClassInfo *Info = ClassForToken(L, TypeToken);
+  if (!Info)
     return false;
 
-  const TypeId ClassId = World->ClassIdForToken(TypeToken);
-  if (ClassId == NoType)
-    return false;
-
-  // Owned until the userdata holds it, because making the userdata can throw.
-  std::unique_ptr<std::shared_ptr<void>> Storage(
-      new std::shared_ptr<void>(std::move(Subject)));
-  Object *Instance = NewObject(L, ClassId, ObjectTag::Shared);
-  Instance->Pointer = Storage->get();
-  Instance->Shared = Storage.release();
+  // Subject stays with this frame until the userdata exists, so a failed
+  // allocation (which throws) still releases it.
+  Object *Instance = NewObject(L, *Info, ObjectTag::Shared);
+  Instance->Pointer = Subject.get();
+  Instance->Shared = std::move(Subject);
   return true;
 }
 
 bool PushOwnedInstance(lua_State *L, const void *TypeToken, void *Subject,
                        void (*Destroy)(void *)) {
-  Model *World = ModelFromLua(L);
-  if (!World || !Subject)
+  if (!Subject)
+    return false;
+  const ClassInfo *Info = ClassForToken(L, TypeToken);
+  if (!Info)
     return false;
 
-  const TypeId ClassId = World->ClassIdForToken(TypeToken);
-  if (ClassId == NoType)
-    return false;
-
-  Object *Instance = NewObject(L, ClassId, ObjectTag::Owned);
+  Object *Instance = NewObject(L, *Info, ObjectTag::Owned);
   Instance->Pointer = Subject;
   Instance->Destroy = Destroy;
   return true;

@@ -72,7 +72,7 @@ An instance is a userdata holding an `Object`:
 | `Pointer` | The object |
 | `Destroy` | How to destroy an owned object |
 | `Control` | The `LifetimeHandle` control block for a borrowed object |
-| `Shared` | A `shared_ptr<void>` holder, for a shared object |
+| `Shared` | A `shared_ptr<void>` held in place, for a shared object |
 
 Reading an instance checks `Magic`, the class and, for a borrowed one, `Control->Alive`. A derived instance passed where a base is expected goes through `Model::RebaseTo`, which adds each class's stored base offset along the chain.
 

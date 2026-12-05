@@ -58,7 +58,7 @@ OwnedValue ReadOwned(lua_State *L, int Index, int Depth) {
     if (Described.Live && Info &&
         static_cast<ObjectTag>(Instance->Tag) == ObjectTag::Shared &&
         Instance->Shared)
-      Described.Object = *Instance->Shared;
+      Described.Object = Instance->Shared;
     return OwnedValue::FromUserdata(std::move(Described));
   }
 
@@ -176,9 +176,12 @@ int PushOwnedValue(lua_State *L, const OwnedValue &Value) {
     const auto FieldCount = static_cast<int>(Table->Fields.size());
     const auto ItemCount = static_cast<int>(Table->Items.size());
     lua_createtable(L, ItemCount, FieldCount);
+    // The table is new and has no metatable, so a raw write is the same as
+    // lua_setfield without the strlen and the metamethod lookup.
     for (const OwnedTable::Entry &Field : Table->Fields) {
+      lua_pushlstring(L, Field.Key.data(), Field.Key.size());
       PushOwnedValue(L, Field.Value);
-      lua_setfield(L, -2, Field.Key.c_str());
+      lua_rawset(L, -3);
     }
 
     int Position = 1;
