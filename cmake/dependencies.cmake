@@ -14,9 +14,20 @@ set(LUAU_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 
 if(LUNA_LUAU_SOURCE)
     if(NOT EXISTS "${LUNA_LUAU_SOURCE}/CMakeLists.txt")
+        # The path lives in CMakeCache.txt, so it outlives the checkout it named;
+        # say how to get out of that rather than only that it is wrong.
+        if(EXISTS "${LUNA_LUAU_SOURCE}")
+            set(_luna_luau_problem "exists but has no Luau CMakeLists.txt")
+        else()
+            set(_luna_luau_problem "does not exist")
+        endif()
         message(FATAL_ERROR
-            "LUNA_LUAU_SOURCE is set to '${LUNA_LUAU_SOURCE}' but no "
-            "Luau CMakeLists.txt exists there")
+            "LUNA_LUAU_SOURCE is '${LUNA_LUAU_SOURCE}', which "
+            "${_luna_luau_problem}. The value is remembered in this build "
+            "directory's CMakeCache.txt from an earlier configure, so it may "
+            "point at a checkout that has since moved or been deleted.\n"
+            "To fetch Luau instead, configure again with -DLUNA_LUAU_SOURCE=\n"
+            "To use another checkout, pass -DLUNA_LUAU_SOURCE=<path to luau>")
     endif()
     add_subdirectory("${LUNA_LUAU_SOURCE}" "${CMAKE_BINARY_DIR}/_luau"
                      EXCLUDE_FROM_ALL)

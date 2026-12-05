@@ -22,8 +22,12 @@ set(_luna_imgui_root "")
 if(LUNA_IMGUI_SOURCE)
     if(NOT EXISTS "${LUNA_IMGUI_SOURCE}/imgui.cpp")
         message(FATAL_ERROR
-            "LUNA_IMGUI_SOURCE is set to '${LUNA_IMGUI_SOURCE}' but there is no "
-            "imgui.cpp there")
+            "LUNA_IMGUI_SOURCE is '${LUNA_IMGUI_SOURCE}', but there is no "
+            "imgui.cpp there. The value is remembered in this build directory's "
+            "CMakeCache.txt, so it may name a checkout that has since moved or "
+            "been deleted.\n"
+            "To fetch ImGui instead, configure again with -DLUNA_IMGUI_SOURCE=\n"
+            "To skip the demo, pass -DLUNA_BUILD_DEMO=OFF")
     endif()
     set(_luna_imgui_root "${LUNA_IMGUI_SOURCE}")
 else()
