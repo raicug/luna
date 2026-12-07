@@ -6,10 +6,12 @@
 #include <luacode.h>
 #include <lualib.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -69,9 +71,9 @@ void InterruptHook(lua_State *L, int Gc) {
 }
 
 int GuardEntry(lua_State *L) {
-  auto *Work = static_cast<const std::function<void()> *>(lua_touserdata(L, 1));
+  const auto *Job = static_cast<const GuardJob *>(lua_touserdata(L, 1));
   try {
-    (*Work)();
+    Job->Run(Job->Context);
   } catch (const MarshalError &Thrown) {
     luaL_error(L, "%s", Thrown.what());
   }
@@ -150,12 +152,11 @@ ErrorDiagnostic MakeError(lua_State *L, ErrorCategory Category) {
 } // namespace detail
 
 namespace detail {
-bool RunGuarded(Runtime &R, const std::function<void()> &Work,
-                std::string &Failure) {
+bool RunGuardedJob(Runtime &R, const GuardJob &Job, std::string &Failure) {
   lua_State *L = R.L;
   const int Base = lua_gettop(L);
   lua_rawgeti(L, LUA_REGISTRYINDEX, R.GuardRef);
-  lua_pushlightuserdata(L, const_cast<std::function<void()> *>(&Work));
+  lua_pushlightuserdata(L, const_cast<GuardJob *>(&Job));
   const int Status = lua_pcall(L, 1, 0, 0);
   if (Status == 0) {
     lua_settop(L, Base);
@@ -192,6 +193,33 @@ bool SuspendCurrentChunkUntil(void *VM, const void *Key) {
 }
 
 namespace detail {
+void NoteDue(Runtime &R, double Due) noexcept {
+  if (Due < R.NextDue)
+    R.NextDue = Due;
+}
+
+// Appends a task and indexes it. Returns its index.
+std::size_t AddTask(Runtime &R, Task Entry) {
+  const double Due = Entry.Due;
+  R.Tasks.push_back(std::move(Entry));
+  NoteDue(R, Due);
+  return R.Tasks.size() - 1;
+}
+
+// Parks a task on Key, or unparks it with null, keeping the counts in step.
+void SetWaitKey(Runtime &R, Task &Entry, const void *Key) {
+  if (Entry.WaitKey == Key)
+    return;
+  if (Entry.WaitKey) {
+    const auto Found = R.WaitCounts.find(Entry.WaitKey);
+    if (Found != R.WaitCounts.end() && --Found->second == 0)
+      R.WaitCounts.erase(Found);
+  }
+  Entry.WaitKey = Key;
+  if (Key)
+    ++R.WaitCounts[Key];
+}
+
 // The task a coroutine belongs to, if the scheduler already knows it.
 Task *TaskOf(Runtime &R, lua_State *L) {
   if (R.HasRunning && R.RunningIndex < R.Tasks.size()) {
@@ -217,8 +245,32 @@ Task *Adopt(Runtime &R, lua_State *L) {
   Entry.ThreadRef = luna::detail::PinTop(R.L);
   Entry.Id = R.NextId++;
   Entry.Adopted = true;
-  R.Tasks.push_back(Entry);
-  return &R.Tasks.back();
+  return &R.Tasks[AddTask(R, std::move(Entry))];
+}
+
+lua_State *AcquireCallThread(lua_State *Main) {
+  Runtime *R = RuntimeFromLua(Main);
+  if (R && R->SpareThread && !R->SpareBusy) {
+    R->SpareBusy = true;
+    return R->SpareThread;
+  }
+  lua_State *Thread = lua_newthread(Main);
+  if (R && !R->SpareThread) {
+    // Pinned for the life of the state, so it can be handed out again.
+    lua_pushvalue(Main, -1);
+    (void)luna::detail::PinTop(Main);
+    R->SpareThread = Thread;
+    R->SpareBusy = true;
+  }
+  return Thread;
+}
+
+void ReleaseCallThread(lua_State *Main, lua_State *Thread, int Base) noexcept {
+  lua_settop(Thread, 0);
+  Runtime *R = RuntimeFromLua(Main);
+  if (R && Thread == R->SpareThread)
+    R->SpareBusy = false;
+  lua_settop(Main, Base);
 }
 
 bool CompleteSuspension(lua_State *L) {
@@ -240,11 +292,12 @@ bool CompleteSuspension(lua_State *L) {
   Entry->Elapsed = Elapsed && !Key;
   Entry->Since = R->Clock;
   if (Key) {
-    Entry->WaitKey = Key;
+    SetWaitKey(*R, *Entry, Key);
     Entry->Due = std::numeric_limits<double>::infinity();
   } else {
-    Entry->WaitKey = nullptr;
+    SetWaitKey(*R, *Entry, nullptr);
     Entry->Due = R->Clock + Delay;
+    NoteDue(*R, Entry->Due);
   }
   return true;
 }
@@ -423,14 +476,54 @@ bool PumpOnce(detail::Runtime &R, std::size_t Index, ErrorDiagnostic &Failure,
   return false;
 }
 
+void ReportFailure(detail::Runtime &R, std::uint64_t Task,
+                   ErrorDiagnostic Error) {
+  if (!R.Settings.OnTaskError)
+    return;
+  try {
+    R.Settings.OnTaskError(TaskFailure{Task, std::move(Error)});
+  } catch (...) {
+  }
+}
+
 void ReleaseTask(detail::Runtime &R, std::size_t Index) {
   detail::Task &Entry = R.Tasks[Index];
   if (Entry.Dead)
     return;
   if (Entry.ThreadRef != LUA_NOREF)
     luna::detail::Unpin(R.L, Entry.ThreadRef);
+  detail::SetWaitKey(R, Entry, nullptr);
+  Entry.Resume = nullptr;
   Entry.Dead = true;
   ++R.DeadTasks;
+}
+
+// Runs every live task that is due, in list order, and recomputes NextDue on
+// the way. Skip is a task the caller runs itself (Execute's own chunk); Limit
+// stops the walk at the tasks that existed when it began, as Tick has always
+// done. A task that becomes due during the walk, ahead of where the walk has
+// got to, still runs in it.
+void PumpDue(detail::Runtime &R, std::size_t Limit, std::size_t Skip) {
+  R.NextDue = std::numeric_limits<double>::infinity();
+  for (std::size_t Index = 0; Index < Limit && Index < R.Tasks.size();
+       ++Index) {
+    if (R.Tasks[Index].Dead)
+      continue;
+    if (Index == Skip || R.Tasks[Index].Running ||
+        R.Tasks[Index].Due > R.Clock) {
+      detail::NoteDue(R, R.Tasks[Index].Due);
+      continue;
+    }
+
+    ErrorDiagnostic Failure;
+    if (!PumpOnce(R, Index, Failure)) {
+      if (Failure.Category() != ErrorCategory::None)
+        ReportFailure(R, R.Tasks[Index].Id, std::move(Failure));
+      ReleaseTask(R, Index);
+    } else if (!R.Tasks[Index].Dead) {
+      detail::NoteDue(R, R.Tasks[Index].Due);
+    }
+  }
 }
 
 // Holds the scheduler's indices still: nothing may reclaim entries while a loop
@@ -451,13 +544,8 @@ void CompactTasks(detail::Runtime &R) {
       R.DeadTasks * 2 < R.Tasks.size())
     return;
 
-  std::vector<detail::Task> Live;
-  Live.reserve(R.Tasks.size() - R.DeadTasks);
-  for (detail::Task &Entry : R.Tasks) {
-    if (!Entry.Dead)
-      Live.push_back(Entry);
-  }
-  R.Tasks = std::move(Live);
+  // In place: live entries move down, nothing is copied.
+  std::erase_if(R.Tasks, [](const detail::Task &Entry) { return Entry.Dead; });
   R.DeadTasks = 0;
 }
 
@@ -475,20 +563,11 @@ void DrainInbox(detail::Runtime &R) {
     R.Owner->Wake(Entry.first, std::move(Entry.second));
 }
 
-void ReportFailure(detail::Runtime &R, std::uint64_t Task,
-                   ErrorDiagnostic Error) {
-  if (!R.Settings.OnTaskError)
-    return;
-  try {
-    R.Settings.OnTaskError(TaskFailure{Task, std::move(Error)});
-  } catch (...) {
-  }
-}
 } // namespace
 
 namespace detail {
-std::uint64_t StartTask(lua_State *VM, StartMode Mode, double Delay,
-                        const std::function<int(lua_State *)> &Prepare) {
+std::uint64_t StartTaskWith(lua_State *VM, StartMode Mode, double Delay,
+                            const TaskPreparer &Prepare) {
   Runtime *Core = RuntimeFromLua(VM);
   if (!Core || !Core->L)
     return 0;
@@ -505,7 +584,7 @@ std::uint64_t StartTask(lua_State *VM, StartMode Mode, double Delay,
           [&] {
             Co = lua_newthread(R.L);
             ThreadRef = luna::detail::PinTop(R.L);
-            Count = Prepare(Co);
+            Count = Prepare.Push(Co, Prepare.Context);
           },
           Fault)) {
     if (ThreadRef != LUA_NOREF)
@@ -520,9 +599,8 @@ std::uint64_t StartTask(lua_State *VM, StartMode Mode, double Delay,
   Entry.Id = R.NextId++;
   Entry.Due = R.Clock + (Mode == StartMode::After && Delay > 0.0 ? Delay : 0.0);
   Entry.StartArgs = Count;
-  R.Tasks.push_back(Entry);
-  const std::size_t Index = R.Tasks.size() - 1;
   const std::uint64_t Id = Entry.Id;
+  const std::size_t Index = AddTask(R, std::move(Entry));
   if (Mode == StartMode::Now) {
     ErrorDiagnostic Failure;
     if (!PumpOnce(R, Index, Failure)) {
@@ -535,8 +613,7 @@ std::uint64_t StartTask(lua_State *VM, StartMode Mode, double Delay,
 }
 } // namespace detail
 
-ExecutionResult State::Execute(std::string_view Source,
-                               std::string_view Name) {
+ExecutionResult State::Execute(std::string_view Source, std::string_view Name) {
   if (!IsReady())
     return ExecutionResult(
         ErrorDiagnostic(ErrorCategory::Runtime, "the state is not ready"));
@@ -578,23 +655,13 @@ ExecutionResult State::Execute(std::string_view Source,
   Entry.ThreadRef = ThreadRef;
   Entry.Id = R.NextId++;
   Entry.Due = R.Clock;
-  R.Tasks.push_back(Entry);
-  const std::size_t Index = R.Tasks.size() - 1;
+  const std::size_t Index = detail::AddTask(R, std::move(Entry));
   ErrorDiagnostic Failure;
   for (;;) {
     DrainInbox(R);
-    for (std::size_t Other = 0; Other < R.Tasks.size(); ++Other) {
-      if (Other == Index || R.Tasks[Other].Dead || R.Tasks[Other].Running)
-        continue;
-      if (R.Tasks[Other].Due > R.Clock)
-        continue;
-      ErrorDiagnostic Failed;
-      if (!PumpOnce(R, Other, Failed)) {
-        if (Failed.Category() != ErrorCategory::None)
-          ReportFailure(R, R.Tasks[Other].Id, std::move(Failed));
-        ReleaseTask(R, Other);
-      }
-    }
+    // Nothing else is due before NextDue, so the walk is skipped until then.
+    if (R.NextDue <= R.Clock)
+      PumpDue(R, std::numeric_limits<std::size_t>::max(), Index);
 
     const bool Alive = PumpOnce(R, Index, Failure);
     if (Failure.Category() != ErrorCategory::None) {
@@ -1030,10 +1097,9 @@ std::uint64_t State::Spawn(std::string_view Source, std::string_view Name) {
   Entry.ThreadRef = ThreadRef;
   Entry.Id = R.NextId++;
   Entry.Due = R.Clock;
-  R.Tasks.push_back(Entry);
-  const std::size_t Index = R.Tasks.size() - 1;
+  const std::uint64_t Id = Entry.Id;
+  const std::size_t Index = detail::AddTask(R, std::move(Entry));
   ErrorDiagnostic Failure;
-  const std::uint64_t Id = R.Tasks[Index].Id;
   if (!PumpOnce(R, Index, Failure)) {
     if (Failure.Category() != ErrorCategory::None)
       ReportFailure(R, Id, std::move(Failure));
@@ -1052,20 +1118,10 @@ void State::Tick(double DeltaSeconds) {
     R.Clock += DeltaSeconds;
 
   DrainInbox(R);
-  {
+  // Nothing is due before NextDue, so a tick ahead of it has nothing to run.
+  if (R.NextDue <= R.Clock) {
     PumpScope Scope(R);
-    const std::size_t Count = R.Tasks.size();
-    for (std::size_t Index = 0; Index < Count; ++Index) {
-      if (R.Tasks[Index].Dead || R.Tasks[Index].Due > R.Clock)
-        continue;
-
-      ErrorDiagnostic Failure;
-      if (!PumpOnce(R, Index, Failure)) {
-        if (Failure.Category() != ErrorCategory::None)
-          ReportFailure(R, R.Tasks[Index].Id, std::move(Failure));
-        ReleaseTask(R, Index);
-      }
-    }
+    PumpDue(R, R.Tasks.size(), std::numeric_limits<std::size_t>::max());
   }
 
   CompactTasks(R);
@@ -1076,24 +1132,21 @@ bool State::Cancel(std::uint64_t Handle) {
     return false;
 
   detail::Runtime &R = *Core;
-  for (std::size_t Index = 0; Index < R.Tasks.size(); ++Index) {
-    if (R.Tasks[Index].Id != Handle || R.Tasks[Index].Dead)
-      continue;
-    ReleaseTask(R, Index);
-    return true;
-  }
-  return false;
+  const auto Found =
+      std::lower_bound(R.Tasks.begin(), R.Tasks.end(), Handle,
+                       [](const detail::Task &Entry, std::uint64_t Id) {
+                         return Entry.Id < Id;
+                       });
+  if (Found == R.Tasks.end() || Found->Id != Handle || Found->Dead)
+    return false;
+  ReleaseTask(R, static_cast<std::size_t>(Found - R.Tasks.begin()));
+  return true;
 }
 
 std::uint32_t State::PendingTasks() const noexcept {
   if (!Core)
     return 0;
-  std::uint32_t Live = 0;
-  for (const detail::Task &Entry : Core->Tasks) {
-    if (!Entry.Dead)
-      ++Live;
-  }
-  return Live;
+  return static_cast<std::uint32_t>(Core->Tasks.size() - Core->DeadTasks);
 }
 
 std::size_t State::TaskSlots() const noexcept {
@@ -1157,23 +1210,25 @@ void State::PostWake(const void *Key, std::function<int(void *)> Values) {
 void State::Wake(const void *Key, std::function<int(void *)> Values) {
   if (!Core || !Key)
     return;
-  for (detail::Task &Entry : Core->Tasks) {
+  detail::Runtime &R = *Core;
+  const auto Counted = R.WaitCounts.find(Key);
+  if (Counted == R.WaitCounts.end())
+    return;
+  std::size_t Left = Counted->second;
+  for (detail::Task &Entry : R.Tasks) {
     if (Entry.Dead || Entry.WaitKey != Key)
       continue;
-    Entry.WaitKey = nullptr;
-    Entry.Due = Core->Clock;
+    detail::SetWaitKey(R, Entry, nullptr);
+    Entry.Due = R.Clock;
+    detail::NoteDue(R, Entry.Due);
     Entry.Resume = Values;
+    if (--Left == 0)
+      break;
   }
 }
 
 bool State::HasWaiters(const void *Key) const noexcept {
-  if (!Core || !Key)
-    return false;
-  for (const detail::Task &Entry : Core->Tasks) {
-    if (!Entry.Dead && Entry.WaitKey == Key)
-      return true;
-  }
-  return false;
+  return Core && Key && Core->WaitCounts.count(Key) != 0;
 }
 
 void SuspendMeasured(double DelaySeconds) {
@@ -1274,8 +1329,7 @@ ExecutionResult Chunk::Call(const ValuePack &Arguments) const {
   Entry.ThreadRef = ThreadRef;
   Entry.Id = R.NextId++;
   Entry.Due = R.Clock;
-  R.Tasks.push_back(Entry);
-  const std::size_t Index = R.Tasks.size() - 1;
+  const std::size_t Index = detail::AddTask(R, std::move(Entry));
 
   // The same path Execute and Spawn use. A chunk that yields stays in the task
   // list and carries on from Tick; only a finished or failed one is released.

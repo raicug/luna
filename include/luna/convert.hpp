@@ -79,10 +79,35 @@ enum class StartMode : std::uint8_t { Now, Next, After };
 // new coroutine and returns how many arguments it pushed. Returns the task
 // handle, or 0 when the task could not be made (the failure goes to
 // OnTaskError).
+struct TaskPreparer {
+  int (*Push)(lua_State *, void *) = nullptr;
+  void *Context = nullptr;
+};
+
+std::uint64_t StartTaskWith(lua_State *VM, StartMode Mode, double Delay,
+                            const TaskPreparer &Prepare);
+
+// Prepare is called in place, never copied into a std::function.
+template <class F>
 std::uint64_t StartTask(lua_State *VM, StartMode Mode, double Delay,
-                        const std::function<int(lua_State *)> &Prepare);
+                        F &&Prepare) {
+  using Body = std::remove_reference_t<F>;
+  const TaskPreparer Preparer{
+      [](lua_State *Co, void *Context) {
+        return (*static_cast<Body *>(Context))(Co);
+      },
+      const_cast<void *>(static_cast<const void *>(&Prepare))};
+  return StartTaskWith(VM, Mode, Delay, Preparer);
+}
 
 bool CompleteSuspension(lua_State *L);
+
+// A thread for the host to call a script function on, off the coroutine of any
+// running task. The state keeps one spare and hands it out when it is free; a
+// nested call gets a fresh thread, anchored on Main's stack. Release empties
+// the thread, frees the spare and puts Main's stack back to Base.
+lua_State *AcquireCallThread(lua_State *Main);
+void ReleaseCallThread(lua_State *Main, lua_State *Thread, int Base) noexcept;
 
 template <class T> struct Unref {
   using Type = std::remove_cv_t<std::remove_reference_t<T>>;
@@ -768,6 +793,26 @@ int CallAndWrite(lua_State *L, F &Fn, Slots &Stored,
   }
 }
 
+#if defined(_MSC_VER)
+#define LUNA_COLD __declspec(noinline)
+#else
+#define LUNA_COLD __attribute__((noinline, cold))
+#endif
+
+// Out of line, so the error text costs nothing on a call that succeeds.
+LUNA_COLD inline void FormatArgumentError(std::string &Error, int Argument,
+                                          const char *Name,
+                                          const std::string &Detail) {
+  Error = "argument ";
+  Error += std::to_string(Argument);
+  if (Name && *Name) {
+    Error += " of ";
+    Error += Name;
+  }
+  Error += ": ";
+  Error += Detail;
+}
+
 template <class R, class... A, class F>
 int InvokeCall(lua_State *L, F &Fn, const TypeId *ArgIds, const char *Name,
                std::string &Error) {
@@ -775,30 +820,22 @@ int InvokeCall(lua_State *L, F &Fn, const TypeId *ArgIds, const char *Name,
   using Slots = std::tuple<SlotType<A>...>;
   Slots Stored{};
   int Failed = 0;
-  std::string Detail;
+  // One for every parameter: only the first failure is kept, and the reads
+  // stop there.
+  ArgError Problem;
   auto ReadOne = [&]<std::size_t I>(std::integral_constant<std::size_t, I>) {
     if (Failed != 0)
       return;
-    ArgError Local;
     if (!ReadSlot<std::tuple_element_t<I, Args>>(
             L, static_cast<int>(I) + 1, std::get<I>(Stored),
-            ArgIds ? ArgIds[I] : NoType, Local)) {
+            ArgIds ? ArgIds[I] : NoType, Problem))
       Failed = static_cast<int>(I) + 1;
-      Detail = std::move(Local.Text);
-    }
   };
   [&]<std::size_t... I>(std::index_sequence<I...>) {
     (ReadOne(std::integral_constant<std::size_t, I>{}), ...);
   }(std::index_sequence_for<A...>{});
   if (Failed != 0) {
-    Error = "argument ";
-    Error += std::to_string(Failed);
-    if (Name && *Name) {
-      Error += " of ";
-      Error += Name;
-    }
-    Error += ": ";
-    Error += Detail;
+    FormatArgumentError(Error, Failed, Name, Problem.Text);
     return -1;
   }
 

@@ -80,7 +80,7 @@ struct FireReport {
 };
 ```
 
-`Fire` runs handlers inline, in connection order, over a snapshot of the list:
+`Fire` runs handlers inline, in connection order. It walks the handlers that were connected when it began; one connected during the fire waits for the next. The handlers are called in place, not copied, so a fire costs no allocation:
 
 - **Isolation.** A handler that throws, or a script handler that errors, is counted in `Failed` and its message kept in `FirstError`. The rest still run.
 - **Self-disconnect.** A handler may disconnect itself, or another handler, while firing. A handler disconnected before its turn does not run.

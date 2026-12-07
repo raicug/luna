@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace luna {
@@ -91,7 +92,16 @@ struct Runtime {
   // A closure made at start-up that runs a job under lua_pcall, so setting a
   // guarded call up allocates nothing and cannot itself run out of memory.
   int GuardRef = LUA_NOREF;
+  // In ascending Id order: a task is appended with the next id, and
+  // compaction keeps the order, so Cancel finds a handle by binary search.
   std::vector<Task> Tasks;
+  // How many live tasks are parked on each wait key, so HasWaiters is a lookup
+  // and Wake can stop once it has found them all.
+  std::unordered_map<const void *, std::size_t> WaitCounts;
+  // No live task is due before this. A tick that comes earlier has nothing to
+  // run and skips the walk over the task list. Every write to a task's Due
+  // lowers it (NoteDue), and a full walk recomputes it.
+  double NextDue = 0.0;
   // Wakes posted by other threads, applied on the state's own thread.
   std::mutex InboxLock;
   std::vector<std::pair<const void *, std::function<int(void *)>>> Inbox;
@@ -101,6 +111,9 @@ struct Runtime {
   std::size_t DeadTasks = 0;
   int PumpDepth = 0;
   std::uint64_t NextId = 1;
+  // The thread Delegate::Invoke runs on when no other invoke is using it.
+  lua_State *SpareThread = nullptr;
+  bool SpareBusy = false;
   bool HasRunning = false;
   std::size_t RunningIndex = 0;
   // What require reads modules through, and whether require is installed.
@@ -142,8 +155,21 @@ struct Runtime {
 // Runs Work under lua_pcall on the main thread. A Lua error (out of memory, a
 // read-only table) or a marshalling error comes back as text in Failure instead
 // of unwinding into the host.
-bool RunGuarded(Runtime &R, const std::function<void()> &Work,
-                std::string &Failure);
+// The job RunGuarded runs: a function and what it works on, so a lambda is
+// passed by address instead of being copied into a std::function.
+struct GuardJob {
+  void (*Run)(void *) = nullptr;
+  void *Context = nullptr;
+};
+
+bool RunGuardedJob(Runtime &R, const GuardJob &Job, std::string &Failure);
+
+template <class F> bool RunGuarded(Runtime &R, F &&Work, std::string &Failure) {
+  using Body = std::remove_reference_t<F>;
+  const GuardJob Job{[](void *Context) { (*static_cast<Body *>(Context))(); },
+                     const_cast<void *>(static_cast<const void *>(&Work))};
+  return RunGuardedJob(R, Job, Failure);
+}
 
 inline Runtime *RuntimeFromLua(lua_State *L) noexcept {
   lua_Callbacks *Callbacks = lua_callbacks(L);

@@ -3,6 +3,7 @@
 #include <luna/luna.hpp>
 
 #include <algorithm>
+#include <deque>
 #include <optional>
 
 namespace luna {
@@ -17,15 +18,21 @@ struct Subscription {
 
 struct SignalCore {
   std::string Name;
-  std::vector<Subscription> Subscriptions;
+  // A deque, so a Connect during a fire never moves the entry being called.
+  std::deque<Subscription> Subscriptions;
   std::uint64_t Next = 1;
   Runtime *Waiters = nullptr;
   std::shared_ptr<Liveness> Life;
+  // Fires in progress. Disconnected entries are only removed once it is 0,
+  // so a fire walking the list by index never sees it shift.
+  int Firing = 0;
 };
 } // namespace detail
 
 namespace {
 void Prune(detail::SignalCore &Core) {
+  if (Core.Firing != 0)
+    return;
   Core.Subscriptions.erase(
       std::remove_if(
           Core.Subscriptions.begin(), Core.Subscriptions.end(),
@@ -127,25 +134,36 @@ ScriptConnection ScriptSignal::Connect(Delegate<void(ValuePack)> Handler,
 }
 
 void ScriptSignal::Fire(ValuePack Payload) const {
-  // Handlers connect and disconnect while they run, so they run from a copy.
+  // Handlers connect and disconnect while they run. The ones connected when
+  // the fire began are walked by index: a disconnect only marks its entry,
+  // and nothing is removed until the outermost fire ends, so the indices hold.
+  // A handler connected during the fire waits for the next one.
   const std::shared_ptr<detail::SignalCore> Keep = Core;
-  const std::vector<detail::Subscription> Snapshot = Core->Subscriptions;
-  for (const detail::Subscription &Entry : Snapshot) {
-    if (!IsAlive(*Keep, Entry.Id))
-      continue;
-    if (Entry.Once) {
-      for (detail::Subscription &Live : Keep->Subscriptions) {
-        if (Live.Id == Entry.Id)
-          Live.Alive = false;
-      }
-    }
+  struct FiringScope {
+    detail::SignalCore &Core;
+    explicit FiringScope(detail::SignalCore &In) : Core(In) { ++Core.Firing; }
+    ~FiringScope() { --Core.Firing; }
+  };
+  {
+    FiringScope Scope(*Keep);
+    const std::size_t Count = Keep->Subscriptions.size();
+    for (std::size_t Index = 0;
+         Index < Count && Index < Keep->Subscriptions.size(); ++Index) {
+      // Stays put: the list is a deque and nothing is erased mid-fire, so
+      // the handler is called in place, not copied.
+      detail::Subscription &Entry = Keep->Subscriptions[Index];
+      if (!Entry.Alive)
+        continue;
+      if (Entry.Once)
+        Entry.Alive = false;
 
-    if (Entry.Script.IsBound()) {
-      Entry.Script.Spawn(Payload);
-    } else if (Entry.Host) {
-      try {
-        Entry.Host(Payload);
-      } catch (...) {
+      if (Entry.Script.IsBound()) {
+        Entry.Script.Spawn(Payload);
+      } else if (Entry.Host) {
+        try {
+          Entry.Host(Payload);
+        } catch (...) {
+        }
       }
     }
   }

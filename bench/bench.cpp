@@ -353,6 +353,81 @@ void Registration() {
       Result{"register 260 functions + 100 properties", Total, 0.0, 25e6});
 }
 
+// The host calling a script function it holds, as an event handler would.
+void DelegateInvoke() {
+  constexpr std::size_t kIterations = 200000;
+  luna::State State;
+  luna::BindingRegistry Registry = State.Bindings();
+  luna::Delegate<double(double)> Handler;
+  Registry.RegisterFunction(
+      "hold",
+      [&Handler](luna::Delegate<double(double)> F) { Handler = std::move(F); });
+  (void)State.Execute("hold(function(x) return x + 1 end)");
+  double Sum = 0.0;
+  const double BoundNs = Measure(kIterations, [&]() {
+    for (std::size_t Index = 0; Index < kIterations; ++Index)
+      Sum += Handler.Invoke(1.0).ValueOr(0.0);
+  });
+  if (Sum <= 0.0)
+    std::printf("  delegate: no result\n");
+  Results.push_back(
+      Result{"Delegate::Invoke, host to script", BoundNs, 0.0, 2000.0});
+}
+
+// A signal with 16 host handlers, fired from the host.
+void SignalFire() {
+  constexpr std::size_t kIterations = 100000;
+  luna::ScriptSignal Signal("Changed");
+  double Total = 0.0;
+  for (int Index = 0; Index < 16; ++Index) {
+    Signal.Connect([&Total, Index](const luna::ValuePack &Values) {
+      Total += Values.At(0).AsNumber() + Index;
+    });
+  }
+  luna::ValuePack Payload;
+  Payload.Append(luna::OwnedValue(1.0));
+  const double BoundNs = Measure(kIterations, [&]() {
+    for (std::size_t Index = 0; Index < kIterations; ++Index)
+      Signal.Fire(Payload);
+  });
+  if (Total <= 0.0)
+    std::printf("  signal: no handler ran\n");
+  Results.push_back(
+      Result{"Signal::Fire, 16 host handlers", BoundNs, 0.0, 5000.0});
+}
+
+// A tick with nothing due while 10,000 tasks wait, which a busy host pays
+// every frame.
+void IdleTick() {
+  constexpr std::size_t kIterations = 20000;
+  luna::State State;
+  luna::BindingRegistry Registry = State.Bindings();
+  Registry.RegisterFunction("wait",
+                            [](double Seconds) { luna::Suspend(Seconds); });
+  for (int Index = 0; Index < 10000; ++Index)
+    (void)State.Spawn("wait(1e9)");
+  const double BoundNs = Measure(kIterations, [&]() {
+    for (std::size_t Index = 0; Index < kIterations; ++Index)
+      State.Tick(0.001);
+  });
+  Results.push_back(
+      Result{"Tick, nothing due, 10,000 tasks waiting", BoundNs, 0.0, 50000.0});
+}
+
+// task.spawn of a function that returns at once.
+void SpawnFinish() {
+  constexpr std::size_t kIterations = 100000;
+  luna::State State;
+  luna::BindingRegistry Registry = State.Bindings();
+  (void)luna::RegisterTaskLibrary(Registry, false);
+  const double BoundNs = Measure(kIterations, [&State]() {
+    (void)State.Execute("local f = function() end\n"
+                        "for i = 1, 100000 do task.spawn(f) end");
+  });
+  Results.push_back(
+      Result{"task.spawn, function returns at once", BoundNs, 0.0, 10000.0});
+}
+
 void Concurrency() {
   luna::State State;
   luna::BindingRegistry Registry = State.Bindings();
@@ -386,6 +461,10 @@ int main(int Argc, char **Argv) {
   OwnedValueTable();
   YieldResume();
   Registration();
+  DelegateInvoke();
+  SignalFire();
+  IdleTick();
+  SpawnFinish();
   Concurrency();
   const int Failed = Print();
 

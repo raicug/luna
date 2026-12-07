@@ -22,13 +22,21 @@ Measured with MSVC `/O2 /Ob2`.
 
 | Workload | Hand-written | Bound | Pure Luau | Delta | Gate |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Property read, 100-member class | `__index` plus a table read | 59 ns | 48 ns | **11 ns** | 45 ns |
-| Method call, member function | a Luau method on a metatable | 64 ns | 36 ns | **28 ns** | 60 ns |
-| `Vector3` add | a table with `__add` | 139 ns | 198 ns | **−58 ns** | 60 ns |
-| `OwnedValue` table, 8 fields and 2 instances | a `build()` that calls `Sprite.new()` twice | 1,129 ns | 513 ns | **604 ns** | 1.2 µs |
-| `task.wait(0)`, yield and resume | none | 1,014 ns | | **1,014 ns** | 5 µs |
+| Property read, 100-member class | `__index` plus a table read | 57 ns | 48 ns | **9 ns** | 45 ns |
+| Method call, member function | a Luau method on a metatable | 61 ns | 37 ns | **24 ns** | 60 ns |
+| `Vector3` add | a table with `__add` | 133 ns | 196 ns | **−63 ns** | 60 ns |
+| `OwnedValue` table, 8 fields and 2 instances | a `build()` that calls `Sprite.new()` twice | 1,095 ns | 518 ns | **577 ns** | 1.2 µs |
+| `task.wait(0)`, yield and resume | none | 1,000 ns | | **1,000 ns** | 5 µs |
 | Register 260 functions and 100 properties | none | 1.10 ms | | **1.10 ms** | 25 ms |
+| `Delegate::Invoke`, host to script | none | 66 ns | | **66 ns** | 2 µs |
+| `Signal::Fire`, 16 host handlers | none | 160 ns | | **160 ns** | 5 µs |
+| `Tick` with nothing due, 10,000 tasks waiting | none | 10 ns | | **10 ns** | 50 µs |
+| `task.spawn` of a function that returns at once | none | 318 ns | | **318 ns** | 10 µs |
 | 8 scripts on 1 thread | none | 1 thread | | | 1 + 8 |
+
+With `-DLUNA_ENABLE_LTO=ON`, which lets the compiler inline across luna and Luau, a property read takes 44 ns (6 ns faster than the hand-written Luau), a method call 43 ns (7 ns over it), a `Vector3` add 116 ns, `Delegate::Invoke` 53 ns and `task.spawn` 300 ns. The rest do not change measurably.
+
+The `task.wait(0)` workload calls a chunk that waits and is never resumed, so it measures making a task while 50,000 others are still parked, garbage collector work included.
 
 A bound property read is a metamethod call, so it is compared against a Luau metamethod, not against a plain table field. The plain-field comparison would measure the wrong thing.
 
@@ -42,6 +50,10 @@ A bound property read is a metamethod call, so it is compared against a Luau met
 - **A property read dispatches directly.** The getter is kept in the members table as a bare callable, not a closure, and `__index` invokes its thunk in place after one type check and one pointer read.
 - **Dense identity.** A class id is a `uint32` slot from a counter. There are no hashes to compute.
 - **A yield is a coroutine switch.** `Suspend` records the request, the call yields, and the scheduler resumes the coroutine. There is no thread, no sleep and no polling.
+- **Errors stay off the hot path.** Formatting an argument error and raising it live in out-of-line functions, so a call that works carries none of that code.
+- **An idle tick is free.** The scheduler keeps a lower bound on the next wake time, lowered by every write to a task's wake time and recomputed by each full walk, so a `Tick` before it returns at once instead of walking every waiting task. `Cancel` finds a task by binary search, since tasks are kept in handle order, and `HasWaiters` and `Wake` use a count per wait key.
+- **A host call reuses its thread.** `Delegate::Invoke` runs on one spare thread kept for the life of the state; only an invoke made while another is running makes a new one.
+- **A fire calls handlers in place.** Signals keep their handlers in a deque and only mark a handler disconnected during a fire, so the fire walks the live list instead of copying it.
 - **Safepoints cost nothing until asked.** The interrupt hook is not installed until a budget or a `RequestInterrupt` needs it.
 
 ## Where time goes
@@ -50,6 +62,7 @@ A bound property read is a metamethod call, so it is compared against a Luau met
 | --- | --- |
 | Building a table result | Mostly on the host: building the `OwnedValue` takes about 500 ns of the 600 ns, because each value is large (the userdata alternative holds two strings) and each field is moved into a vector. Pushing it is a raw table write per field and one userdata allocation per instance |
 | An overloaded call | The candidate checks run first, and then the winner reads its arguments again |
+| Making a task | A new coroutine, pinned in the registry, for every task. Coroutines are not reused, because a script can keep `coroutine.running()` and would then see another task under it |
 | A thrown exception | Caught at the boundary and rethrown as a Luau error; keep it for real errors |
 | A traceback | Computed once for an error that reaches the host, never for one a script catches |
 

@@ -103,13 +103,17 @@ Registering a name a second time builds an **overload set**: one closure whose u
 
 ## The scheduler
 
-`Runtime` holds a `std::vector<Task>`. A `Task` is a coroutine, its registry ref, a wake time, an optional wait key, and an optional `Resume` function that pushes values for a `Wake`.
+`Runtime` holds a `std::vector<Task>`, in handle order: a task is appended with the next handle, and compaction keeps the order. A `Task` is a coroutine, its registry ref, a wake time, an optional wait key, and an optional `Resume` function that pushes values for a `Wake`.
+
+- `NextDue` is a lower bound on every live task's wake time. `NoteDue` lowers it whenever a wake time is written, and `PumpDue`, the walk `Tick` and `Execute` share, recomputes it as it goes. A `Tick` or `Execute` pass with the clock below it skips the walk. Tasks still run in list order, as they always have.
+- `WaitCounts` counts the live tasks parked on each wait key. `SetWaitKey` keeps it in step, `HasWaiters` reads it, and `Wake` stops once it has found that many.
+- `Cancel` finds a handle by binary search over the list.
 
 - `ResumeTask` saves `HasRunning`, `RunningIndex` and the budget counter, resumes, and restores them, so a nested `Spawn`, `Execute` or `Chunk::Call` leaves the outer task intact. It marks the task `Running` so a nested pump cannot resume it.
 - It never holds a reference into the vector across a resume, because a script can start tasks and grow it.
-- `PumpScope` counts active scheduler loops. `CompactTasks` reclaims finished entries only when that count is zero.
+- `PumpScope` counts active scheduler loops. `CompactTasks` reclaims finished entries in place, and only when that count is zero.
 - `CompleteSuspension` turns a `Suspend` or `Wait` request into a wake time or a wait key on the task that owns the **yielding coroutine**. A coroutine the script made (`coroutine.wrap`) has no task yet, so `Adopt` pins it and adds one, and from then on the scheduler resumes it directly. Its first resumer simply sees it yield.
-- `StartTask` is the one way a function becomes a task. It makes the coroutine under the guard, lets the caller push the function and arguments, and either runs it to its first yield (`Now`) or leaves it for a `Tick` (`Next`, `After`). `Delegate::Spawn` and `task.spawn` both use it.
+- `StartTask` is the one way a function becomes a task. It makes the coroutine under the guard, lets the caller push the function and arguments (the preparing lambda is called in place, through a function pointer, not copied into a `std::function`), and either runs it to its first yield (`Now`) or leaves it for a `Tick` (`Next`, `After`). `Delegate::Spawn` and `task.spawn` both use it.
 - A task can ask for the elapsed time on resume (`SuspendMeasured`), or be resumed with values (`Wake`). `PostWake` queues a wake under a mutex; `DrainInbox` applies it on the state's thread at the start of `Tick` and each `Execute` pass.
 
 ## Interrupts and budgets
@@ -118,7 +122,7 @@ Registering a name a second time builds an **overload set**: one closure whose u
 
 ## Delegates
 
-A `Delegate` stores the *main thread* of the state and a registry ref, not the coroutine that captured the function. `Invoke` creates a fresh thread from the main thread, anchors it on the main stack, pushes the function and arguments, and calls with `lua_pcall`. It is why a delegate survives the end of the task that registered it.
+A `Delegate` stores the *main thread* of the state and a registry ref, not the coroutine that captured the function. `Invoke` takes a thread from `AcquireCallThread`: the state's one spare thread when no other invoke holds it, otherwise a fresh thread anchored on the main stack. It pushes the function and arguments and calls with `lua_pcall`, and `ReleaseCallThread` empties the thread and frees the spare on every way out. It is why a delegate survives the end of the task that registered it.
 
 ## Guarded calls
 

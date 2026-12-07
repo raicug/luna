@@ -1,5 +1,6 @@
 #include <luna/luna.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -635,6 +636,69 @@ void TestScheduler() {
   Check(F.State.PendingTasks() == 0, "a cancelled task is gone");
 }
 
+// The scheduler keeps a due-time bound, wait-key counts and an ordered task
+// list. Each has to agree with what the tasks are actually doing.
+void TestSchedulerBookkeeping() {
+  Fixture F;
+  luna::BindingRegistry Registry = F.State.Bindings();
+  std::vector<std::string> Log;
+  static int Key = 0;
+  Registry.Register(
+      "log", [&Log](std::string What) { Log.push_back(std::move(What)); });
+  Registry.Register("wait", [](double Seconds) { luna::Suspend(Seconds); });
+  Registry.Register("park", [] { luna::WaitForSignal(&Key); });
+  Registry.Register("wake", [&F] { F.State.Wake(&Key); });
+
+  const std::uint64_t First = F.State.Spawn("park()\nlog('first')");
+  const std::uint64_t Second = F.State.Spawn("park()\nlog('second')");
+  const std::uint64_t Third = F.State.Spawn("park()\nlog('third')");
+  Check(First && Second && Third && F.State.HasWaiters(&Key),
+        "three tasks park on one key");
+  Check(F.State.Cancel(Second), "a parked task cancels");
+  Check(F.State.HasWaiters(&Key), "the other two still wait");
+  F.State.Wake(&Key);
+  Check(!F.State.HasWaiters(&Key), "a wake leaves nobody waiting");
+  F.State.Tick(0.0);
+  Check(Log == std::vector<std::string>{"first", "third"},
+        "the woken tasks run, in the order they started");
+
+  const std::uint64_t Lone = F.State.Spawn("park()\nlog('lone')");
+  Check(F.State.Cancel(Lone) && !F.State.HasWaiters(&Key),
+        "cancelling the only waiter leaves the key free");
+
+  // Enough short tasks that the list is compacted, around a long one.
+  Log.clear();
+  const std::uint64_t Long = F.State.Spawn("wait(5)\nlog('long')");
+  for (int Index = 0; Index < 64; ++Index)
+    (void)F.State.Spawn("wait(0.1)");
+  F.State.Tick(0.2);
+  F.State.Tick(0.0);
+  Check(F.State.TaskSlots() < 20,
+        "finished tasks are reclaimed: " + std::to_string(F.State.TaskSlots()));
+  Check(F.State.Cancel(Long), "a task started before a compaction cancels");
+  Check(!F.State.Cancel(Long), "a task does not cancel twice");
+  F.State.Tick(10.0);
+  Check(Log.empty(), "the cancelled task never ran");
+
+  // An idle tick skips the task list; the clock still moves, so a task
+  // becomes due exactly when it should.
+  const std::uint64_t Timed = F.State.Spawn("wait(1)\nlog('timed')");
+  for (int Step = 0; Step < 9; ++Step)
+    F.State.Tick(0.1);
+  Check(Timed && Log.empty(), "nine tenths of a second is not enough");
+  F.State.Tick(0.11);
+  Check(Log == std::vector<std::string>{"timed"}, "the task runs when due");
+
+  // A task woken by an earlier task in the same tick runs in that tick.
+  Log.clear();
+  (void)F.State.Spawn("wait(1)\nwake()\nlog('waker')");
+  (void)F.State.Spawn("park()\nlog('woken')");
+  F.State.Tick(1.0);
+  Check(Log == std::vector<std::string>{"waker", "woken"},
+        "a wake during a tick is picked up by the same tick");
+  Check(F.State.PendingTasks() == 0, "nothing is left pending");
+}
+
 void TestEnumObjects() {
   Fixture F;
   luna::BindingRegistry Registry = F.State.Bindings();
@@ -841,6 +905,81 @@ void TestLimits() {
           "a binding is reachable through a sandboxed global");
     Check(!Sandboxed.Execute("_G.Injected = 1").IsSuccess(),
           "a new global is refused once sandboxed");
+  }
+}
+
+// Both signal kinds walk their handlers in place during a fire. Changes made
+// by a handler must land the way they did when the fire walked a copy.
+void TestSignalChangesWhileFiring() {
+  {
+    luna::Signal<void(int)> Typed;
+    std::vector<std::string> Log;
+    luna::Connection Second;
+    Typed.Connect([&](int Depth) {
+      Log.push_back("first");
+      Second.Disconnect();
+      // Enough connections that a vector would have moved.
+      for (int Index = 0; Index < 64; ++Index)
+        Typed.Connect([&Log](int) { Log.push_back("late"); });
+      if (Depth == 0)
+        Typed.Fire(1);
+    });
+    Second = Typed.Connect([&](int) { Log.push_back("second"); });
+    luna::Connection Self;
+    Self = Typed.Connect([&](int) {
+      Log.push_back("self");
+      Self.Disconnect();
+    });
+    const luna::FireReport Report = Typed.Fire(0);
+    // The nested fire sees first, self and the 64 handlers connected before
+    // it began; the outer fire then reaches self again, already gone.
+    Check(Log.size() == 67 && Log[0] == "first" && Log[1] == "first" &&
+              Log[2] == "self" && Log[3] == "late",
+          "nested and late handlers run as a copied walk would: " +
+              std::to_string(Log.size()));
+    Check(std::count(Log.begin(), Log.end(), "second") == 0,
+          "a handler disconnected earlier in the fire does not run");
+    Check(std::count(Log.begin(), Log.end(), "self") == 1,
+          "a self-disconnecting handler runs once");
+    Check(Report.Invoked == 1, "the outer fire ran only the first handler");
+    Check(Typed.HandlerCount() == 1 + 128,
+          "disconnected handlers are removed after the fire: " +
+              std::to_string(Typed.HandlerCount()));
+    Typed.Clear();
+    Typed.Connect([&](int) { Typed.Clear(); });
+    Typed.Connect([&Log](int) { Log.push_back("after clear"); });
+    Typed.Fire(0);
+    Check(Log.back() != "after clear" && Typed.HandlerCount() == 0,
+          "clearing during a fire stops the rest and empties the signal");
+  }
+  {
+    luna::ScriptSignal Script("Changed");
+    std::vector<std::string> Log;
+    luna::ScriptConnection Second;
+    Script.Connect([&](const luna::ValuePack &Values) {
+      Log.push_back("first");
+      Second.Disconnect();
+      for (int Index = 0; Index < 64; ++Index)
+        Script.Connect(
+            [&Log](const luna::ValuePack &) { Log.push_back("late"); });
+      if (Values.At(0).AsNumber() == 0.0)
+        Script.Fire(1.0);
+    });
+    Second = Script.Connect(
+        [&](const luna::ValuePack &) { Log.push_back("second"); });
+    Script.Connect([&](const luna::ValuePack &) { Log.push_back("once"); },
+                   true);
+    Script.Fire(0.0);
+    Check(Log.size() == 67 && Log[1] == "first" && Log[2] == "once",
+          "a script signal walks nested fires the same way: " +
+              std::to_string(Log.size()));
+    Check(std::count(Log.begin(), Log.end(), "once") == 1,
+          "a once handler runs once across nested fires");
+    Check(std::count(Log.begin(), Log.end(), "second") == 0,
+          "a disconnected handler does not run");
+    Check(Script.ConnectionCount() == 1 + 128,
+          "disconnected and spent handlers are removed after the fire: " +
+              std::to_string(Script.ConnectionCount()));
   }
 }
 
@@ -2441,17 +2580,15 @@ void TestDelegateReturns() {
   luna::Delegate<std::string(std::string)> Shout;
   luna::Delegate<double()> Liar;
   luna::BindingRegistry Registry = F.State.Bindings();
-  Registry.Register("HoldTriple",
-                    [&Triple](luna::Delegate<double(double)> Given) {
-                      Triple = Given;
-                    });
+  Registry.Register(
+      "HoldTriple",
+      [&Triple](luna::Delegate<double(double)> Given) { Triple = Given; });
   Registry.Register("HoldShout",
                     [&Shout](luna::Delegate<std::string(std::string)> Given) {
                       Shout = Given;
                     });
-  Registry.Register("HoldLiar", [&Liar](luna::Delegate<double()> Given) {
-    Liar = Given;
-  });
+  Registry.Register("HoldLiar",
+                    [&Liar](luna::Delegate<double()> Given) { Liar = Given; });
   Check(F.Run("HoldTriple(function(x) return x * 3 end)\n"
               "HoldShout(function(s) return s .. '!' end)\n"
               "HoldLiar(function() return 'text' end)"),
@@ -2467,6 +2604,51 @@ void TestDelegateReturns() {
   Check(!Lied.IsSuccess() &&
             Lied.Diagnostic().find("return value") != std::string::npos,
         "a result of the wrong type fails the call");
+}
+
+// Invoke reuses one spare thread. It must come back clean after a failure,
+// and a handler that invokes another delegate must not share it.
+void TestDelegateThreadReuse() {
+  Fixture F;
+  luna::Delegate<double(double)> Outer;
+  luna::Delegate<double(double)> Inner;
+  luna::Delegate<void()> Thrower;
+  luna::Delegate<void()> Waiter;
+  luna::BindingRegistry Registry = F.State.Bindings();
+  Registry.Register("Hold",
+                    [&](luna::Delegate<double(double)> O,
+                        luna::Delegate<double(double)> I,
+                        luna::Delegate<void()> T, luna::Delegate<void()> W) {
+                      Outer = O;
+                      Inner = I;
+                      Thrower = T;
+                      Waiter = W;
+                    });
+  Registry.Register("CallInner", [&Inner](double Value) {
+    return Inner.Invoke(Value).ValueOr(-1.0);
+  });
+  Registry.Register("wait", [](double Seconds) { luna::Suspend(Seconds); });
+  Check(F.Run("Hold(function(x) return CallInner(x) + 1 end,\n"
+              "     function(x) return x * 10 end,\n"
+              "     function() error('boom') end,\n"
+              "     function() wait(1) end)"),
+        "the handlers are captured");
+
+  Check(Outer.Invoke(2).ValueOr(0.0) == 21.0,
+        "a handler that invokes another delegate gets both results");
+  const auto Failed = Thrower.Invoke();
+  Check(!Failed.IsSuccess() &&
+            Failed.Diagnostic().find("boom") != std::string::npos,
+        "a handler's error comes back: " + Failed.Diagnostic());
+  Check(Inner.Invoke(3).ValueOr(0.0) == 30.0,
+        "the thread is usable after a handler failed");
+  Check(!Waiter.Invoke().IsSuccess(), "a handler cannot wait");
+  Check(Inner.Invoke(4).ValueOr(0.0) == 40.0,
+        "the thread is usable after a refused wait");
+  for (int Round = 0; Round < 1000; ++Round)
+    (void)Inner.Invoke(Round);
+  Check(Outer.Invoke(1).ValueOr(0.0) == 11.0,
+        "many invokes later, nesting still works");
 }
 
 } // namespace
@@ -2829,11 +3011,13 @@ int main() {
   TestIndexFallback();
   TestIteration();
   TestScheduler();
+  TestSchedulerBookkeeping();
   TestEnumObjects();
   TestSuspendFromMetamethod();
   TestContainers();
   TestLimits();
   TestSignals();
+  TestSignalChangesWhileFiring();
   TestOverloads();
   TestDiagnostics();
   TestDefinitions();
@@ -2871,6 +3055,7 @@ int main() {
   TestInspectingValues();
   TestHostAccess();
   TestDelegateReturns();
+  TestDelegateThreadReuse();
   TestModules();
   TestDirectoryLoader();
   TestNamedChunks();

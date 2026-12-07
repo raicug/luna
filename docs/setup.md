@@ -86,6 +86,8 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
 
 `-DLUNA_SANITIZE=address,undefined` (or `thread`) instruments the whole build on GCC and Clang. MSVC accepts `address` only. The benchmark test is not registered under a sanitizer.
 
+`-DLUNA_ENABLE_LTO=ON` builds luna and Luau with link-time optimisation in non-Debug configurations, which lets the compiler inline Luau's API into luna's call paths: a bound method call drops from about 61 ns to 43 ns. It is off by default because an archive built this way only links with the same compiler that made it. Use it when luna is built from source as part of your program, not for a library you hand to other builds.
+
 ## One library and one include directory
 
 `LUNA_BUNDLE_LUAU` (on by default) also produces `luna_bundled.lib` (`libluna_bundled.a` elsewhere): luna and the Luau libraries it needs merged into a single static library. `cmake --install` puts it in `lib/` and the three Luau headers luna's headers include (`lua.h`, `lualib.h`, `luaconf.h`) beside luna's in `include/`. A project then needs no Luau checkout and no CMake package:

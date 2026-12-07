@@ -42,6 +42,24 @@ if(LUNA_SANITIZE)
     endif()
 endif()
 
+# Link-time optimisation lets the compiler inline across luna and Luau, such as
+# the lua_* calls on every bound call. It is off by default because an archive
+# built with it (MSVC /GL, GCC and Clang LTO objects) only links with the
+# compiler that made it, which does not suit a library handed to other builds.
+# Turn it on when luna is built from source as part of the program. Debug
+# configurations are left alone.
+option(LUNA_ENABLE_LTO "Build luna and Luau with link-time optimisation" OFF)
+if(LUNA_ENABLE_LTO)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT _luna_ipo OUTPUT _luna_ipo_reason LANGUAGES C CXX)
+    if(_luna_ipo)
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_DEBUG OFF)
+    else()
+        message(WARNING "LUNA_ENABLE_LTO: not supported here: ${_luna_ipo_reason}")
+    endif()
+endif()
+
 include(cmake/dependencies.cmake)
 
 add_library(luna STATIC

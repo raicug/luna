@@ -60,6 +60,25 @@ struct Target {
   }
 };
 
+// Raises a failed call as a Luau error. Out of line and never inlined, so the
+// formatting and the error machinery stay off the path of a call that works.
+[[noreturn]] LUNA_COLD inline void RaiseCallFailure(lua_State *L,
+                                                    const std::string &Error) {
+  // A callable that asked to suspend and then failed must not leave the request
+  // behind for whatever runs next.
+  ClearSuspensionRequest();
+  luaL_error(L, "%s", Error.c_str());
+}
+
+[[noreturn]] LUNA_COLD inline void RaiseCannotWait(lua_State *L,
+                                                   const std::string &Name) {
+  ClearSuspensionRequest();
+  luaL_error(L,
+             "%s: cannot wait here, because this call is not running in a "
+             "task that can yield",
+             Name.c_str());
+}
+
 // Must stay the first member of Callable: __index dispatches through it.
 struct CallableHeader {
   InvokeThunk Thunk = nullptr;
@@ -167,26 +186,15 @@ template <class F, class R, class... A> struct Callable : CallableHeader {
       Pushed = -1;
     }
 
-    if (Pushed < 0) {
-      // A callable that asked to suspend and then failed must not leave the
-      // request behind for whatever runs next.
-      ClearSuspensionRequest();
-      luaL_error(L, "%s", Error.c_str());
-      return 0;
-    }
+    if (Pushed < 0)
+      RaiseCallFailure(L, Error);
 
     if (SuspensionRequested) {
       // Only a coroutine run by the scheduler can wait. Anywhere else (a
       // handler called from the host, a metamethod) the request is refused, not
       // dropped.
-      if (!lua_isyieldable(L)) {
-        ClearSuspensionRequest();
-        luaL_error(L,
-                   "%s: cannot wait here, because this call is not running "
-                   "in a task that can yield",
-                   Self->Name.c_str());
-        return 0;
-      }
+      if (!lua_isyieldable(L))
+        RaiseCannotWait(L, Self->Name);
       if (CompleteSuspension(L))
         return lua_yield(L, Pushed);
     }
@@ -448,8 +456,16 @@ Delegate<R(A...)>::Invoke(A... Args) const {
 
   auto *Main = static_cast<lua_State *>(Shared->VM);
   const int Base = lua_gettop(Main);
-  // A thread of its own keeps the handler off the coroutine of any running task.
-  lua_State *Thread = lua_newthread(Main);
+  // A thread of its own keeps the handler off the coroutine of any running
+  // task.
+  lua_State *Thread = detail::AcquireCallThread(Main);
+  // Every way out of this function, a throw included, gives the thread back.
+  struct Release {
+    lua_State *Main;
+    lua_State *Thread;
+    int Base;
+    ~Release() { detail::ReleaseCallThread(Main, Thread, Base); }
+  } Releasing{Main, Thread, Base};
   lua_checkstack(Thread, static_cast<int>(sizeof...(A)) * 4 + 8);
   lua_rawgeti(Thread, LUA_REGISTRYINDEX, Shared->Ref);
   int Pushed = 0;
@@ -459,7 +475,6 @@ Delegate<R(A...)>::Invoke(A... Args) const {
   try {
     (PushOne(static_cast<A>(Args)), ...);
   } catch (const std::exception &Thrown) {
-    lua_settop(Main, Base);
     return InvokeResult(DelegateCallResult(Thrown.what()));
   }
   constexpr int Wanted = std::is_void_v<R> ? 0 : 1;
@@ -467,12 +482,10 @@ Delegate<R(A...)>::Invoke(A... Args) const {
   if (Status != 0) {
     const char *Message = lua_tostring(Thread, -1);
     std::string Text = Message ? Message : "handler raised an error";
-    lua_settop(Main, Base);
     return InvokeResult(DelegateCallResult(std::move(Text)));
   }
 
   if constexpr (std::is_void_v<R>) {
-    lua_settop(Main, Base);
     return InvokeResult();
   } else {
     detail::SlotType<R> Slot{};
@@ -484,7 +497,6 @@ Delegate<R(A...)>::Invoke(A... Args) const {
     } catch (const std::exception &Thrown) {
       Problem.Set(Thrown.what());
     }
-    lua_settop(Main, Base);
     if (!Read)
       return InvokeResult(DelegateCallResult("the handler's return value: " +
                                              Problem.Text));

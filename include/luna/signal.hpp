@@ -8,7 +8,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -82,21 +84,28 @@ public:
     return Id;
   }
 
-  bool DisconnectScript(std::size_t Id) {
-    for (std::size_t Index = 0; Index < Slots.size(); ++Index) {
-      if (Slots[Index].Id != Id)
-        continue;
-      Slots.erase(Slots.begin() + static_cast<std::ptrdiff_t>(Index));
-      return true;
-    }
-    return false;
-  }
+  bool DisconnectScript(std::size_t Id) { return Erase(Id); }
 
   FireReport Fire(A... Args) {
     FireReport Report;
-    const std::vector<Slot> Snapshot = Slots;
-    for (const Slot &Entry : Snapshot) {
-      if (!IsLive(Entry.Id))
+    // Walked by index over the handlers connected when the fire began. A
+    // disconnect during the fire empties its slot instead of erasing it, and
+    // the slots are compacted once the outermost fire ends.
+    struct FiringScope {
+      Signal &Self;
+      explicit FiringScope(Signal &In) : Self(In) { ++Self.Firing; }
+      ~FiringScope() {
+        if (--Self.Firing == 0 && Self.Emptied != 0)
+          Self.Compact();
+      }
+    } Scope(*this);
+    const std::size_t Count = Slots.size();
+    for (std::size_t Index = 0; Index < Count && Index < Slots.size();
+         ++Index) {
+      // Called in place: Slots is a deque, so a Connect inside the handler
+      // does not move it, and a disconnect only marks it.
+      const Slot &Entry = Slots[Index];
+      if (!Entry.Alive)
         continue;
       std::string Failure;
       try {
@@ -136,10 +145,22 @@ public:
   }
 
   [[nodiscard]] std::size_t HandlerCount() const noexcept {
-    return Slots.size();
+    return Slots.size() - Emptied;
   }
 
-  void Clear() noexcept { Slots.clear(); }
+  void Clear() noexcept {
+    if (Firing == 0) {
+      Slots.clear();
+      Emptied = 0;
+      return;
+    }
+    for (Slot &Entry : Slots) {
+      if (Entry.Alive) {
+        Entry.Alive = false;
+        ++Emptied;
+      }
+    }
+  }
 
   // Held through the runtime and its liveness token, so moving the State is
   // fine and a State that has gone is noticed rather than called.
@@ -160,6 +181,8 @@ private:
   struct Slot {
     std::size_t Id = 0;
     Sink Callback;
+    // False once disconnected during a fire; the slot goes when it ends.
+    bool Alive = true;
   };
   Connection Add(Sink Callback) {
     const std::size_t Id = Next++;
@@ -174,24 +197,33 @@ private:
     };
   }
 
-  [[nodiscard]] bool IsLive(std::size_t Id) const noexcept {
-    for (const Slot &Entry : Slots)
-      if (Entry.Id == Id)
-        return true;
+  bool Erase(std::size_t Id) {
+    for (std::size_t Index = 0; Index < Slots.size(); ++Index) {
+      if (Slots[Index].Id != Id || !Slots[Index].Alive)
+        continue;
+      if (Firing != 0) {
+        // The handler may be the one running, so it is only marked.
+        Slots[Index].Alive = false;
+        ++Emptied;
+      } else {
+        Slots.erase(Slots.begin() + static_cast<std::ptrdiff_t>(Index));
+      }
+      return true;
+    }
     return false;
   }
 
-  void Erase(std::size_t Id) {
-    for (std::size_t Index = 0; Index < Slots.size(); ++Index) {
-      if (Slots[Index].Id == Id) {
-        Slots.erase(Slots.begin() + static_cast<std::ptrdiff_t>(Index));
-        return;
-      }
-    }
+  void Compact() {
+    std::erase_if(Slots, [](const Slot &Entry) { return !Entry.Alive; });
+    Emptied = 0;
   }
 
-  std::vector<Slot> Slots;
+  // A deque, so a Connect during a fire never moves the slot being called.
+  std::deque<Slot> Slots;
   std::size_t Next = 1;
+  // Fires in progress, and slots emptied during them still to be removed.
+  int Firing = 0;
+  std::size_t Emptied = 0;
   detail::Runtime *HostCore = nullptr;
   std::shared_ptr<detail::Liveness> HostLife;
 };
