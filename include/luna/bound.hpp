@@ -98,7 +98,9 @@ template <class A>
 inline constexpr bool OptionalParam =
     IsOptional<UnrefT<A>>::value || IsArgumentPackV<UnrefT<A>>;
 
-template <class R, class... A> struct Callable : CallableHeader {
+// F is the stored callable itself (a lambda, a function pointer or a member
+// pointer wrapper), so the call is direct and a lambda body can be inlined.
+template <class F, class R, class... A> struct Callable : CallableHeader {
   static constexpr std::size_t Count = sizeof...(A);
   static constexpr std::size_t Required =
       ((OptionalParam<A> ? 0u : 1u) + ... + 0u);
@@ -116,12 +118,12 @@ template <class R, class... A> struct Callable : CallableHeader {
   static_assert(OptionalIsTrailing,
                 "luna: a std::optional or ArgumentPack parameter must come "
                 "after every required one");
-  std::function<R(A...)> Fn;
+  F Fn;
   const void *Tokens[Count ? Count : 1]{};
   TypeId Ids[Count ? Count : 1]{};
   std::string Name;
 
-  Callable() {
+  explicit Callable(F Stored) : Fn(std::move(Stored)) {
     Thunk = &Callable::Dispatch;
     Accept = &Callable::Accepts;
   }
@@ -155,8 +157,8 @@ template <class R, class... A> struct Callable : CallableHeader {
     std::string Error;
     int Pushed = -1;
     try {
-      Pushed = InvokeCall<R, A...>(L, Self->Fn, Self->Ids, nullptr,
-                                   Self->Name.c_str(), Error);
+      Pushed = InvokeCall<R, A...>(L, Self->Fn, Self->Ids, Self->Name.c_str(),
+                                   Error);
     } catch (const std::exception &Thrown) {
       Error = Self->Name + ": " + Thrown.what();
       Pushed = -1;
@@ -202,12 +204,15 @@ private:
      ...);
     return Ok;
   }
-
-public:
-  static int Call(lua_State *L) {
-    return Dispatch(L, lua_touserdata(L, lua_upvalueindex(1)));
-  }
 };
+
+// Every bound callable is pushed as this one C function with its context as
+// upvalue 1, so a closure can be recognised as a bound callable (see
+// ClassNamecall) and dispatched without a Lua call.
+inline int CallableTrampoline(lua_State *L) {
+  void *Context = lua_touserdata(L, lua_upvalueindex(1));
+  return static_cast<CallableHeader *>(Context)->Thunk(L, Context);
+}
 
 template <class A> constexpr const void *TokenOf();
 
@@ -219,7 +224,7 @@ template <class C> void PushCallable(lua_State *L, const void *Raw) {
   void *Memory = lua_newuserdatadtor(L, sizeof(C), &DestroyCallable<C>);
   auto *Ctx = new (Memory) C(*static_cast<const C *>(Raw));
   Ctx->Resolve(L);
-  luna::detail::PushClosure(L, &C::Call, nullptr, 1);
+  luna::detail::PushClosure(L, &CallableTrampoline, nullptr, 1);
 }
 
 template <class C> void *PushContext(lua_State *L, const void *Raw) {
@@ -229,6 +234,17 @@ template <class C> void *PushContext(lua_State *L, const void *Raw) {
   return Ctx;
 }
 
+// Calls a member function through its pointer. Stored in place of a
+// std::function, so the call is one indirect jump through the member pointer.
+template <class M, class Self, class R, class... A> struct MemberCall {
+  M Pointer;
+  R operator()(Self &Receiver, A... Args) const {
+    return (Receiver.*Pointer)(std::forward<A>(Args)...);
+  }
+};
+
+// Fn names the signature as a std::function type (only as a type, for traits
+// such as SetterSlot); Stored is what a Callable keeps and calls.
 template <class F, class = void> struct Sig {
   using Fn = void;
   using Ctx = void;
@@ -236,73 +252,56 @@ template <class F, class = void> struct Sig {
 
 template <class R, class... A> struct Sig<R (*)(A...)> {
   using Fn = std::function<R(A...)>;
-  using Ctx = Callable<R, A...>;
-  static Fn Make(R (*Function)(A...)) { return Fn(Function); }
+  using Stored = R (*)(A...);
+  using Ctx = Callable<Stored, R, A...>;
+  static Stored Make(Stored Function) { return Function; }
 };
 
-template <class C, class R, class... A> struct Sig<R (C::*)(A...)> {
-  using Fn = std::function<R(C &, A...)>;
-  using Ctx = Callable<R, C &, A...>;
-  static Fn Make(R (C::*Function)(A...)) {
-    return [Function](C &Self, A... Args) -> R {
-      return (Self.*Function)(std::forward<A>(Args)...);
-    };
-  }
-};
-
-template <class C, class R, class... A> struct Sig<R (C::*)(A...) const> {
-  using Fn = std::function<R(const C &, A...)>;
-  using Ctx = Callable<R, const C &, A...>;
-  static Fn Make(R (C::*Function)(A...) const) {
-    return [Function](const C &Self, A... Args) -> R {
-      return (Self.*Function)(std::forward<A>(Args)...);
-    };
-  }
-};
-
-template <class C, class R, class... A> struct Sig<R (C::*)(A...) noexcept> {
-  using Fn = std::function<R(C &, A...)>;
-  using Ctx = Callable<R, C &, A...>;
-  static Fn Make(R (C::*Function)(A...) noexcept) {
-    return [Function](C &Self, A... Args) -> R {
-      return (Self.*Function)(std::forward<A>(Args)...);
-    };
-  }
-};
-
-template <class C, class R, class... A>
-struct Sig<R (C::*)(A...) const noexcept> {
-  using Fn = std::function<R(const C &, A...)>;
-  using Ctx = Callable<R, const C &, A...>;
-  static Fn Make(R (C::*Function)(A...) const noexcept) {
-    return [Function](const C &Self, A... Args) -> R {
-      return (Self.*Function)(std::forward<A>(Args)...);
-    };
-  }
-};
+#define LUNA_MEMBER_SIG(QUALS, SELF)                                           \
+  template <class C, class R, class... A> struct Sig<R (C::*)(A...) QUALS> {   \
+    using Fn = std::function<R(SELF &, A...)>;                                 \
+    using Stored = MemberCall<R (C::*)(A...) QUALS, SELF, R, A...>;            \
+    using Ctx = Callable<Stored, R, SELF &, A...>;                             \
+    static Stored Make(R (C::*Function)(A...) QUALS) {                         \
+      return Stored{Function};                                                 \
+    }                                                                          \
+  };
+LUNA_MEMBER_SIG(, C)
+LUNA_MEMBER_SIG(const, const C)
+LUNA_MEMBER_SIG(noexcept, C)
+LUNA_MEMBER_SIG(const noexcept, const C)
+#undef LUNA_MEMBER_SIG
 
 template <class M> struct OperatorSig;
 
 template <class R, class C, class... A> struct OperatorSig<R (C::*)(A...)> {
   using Fn = std::function<R(A...)>;
-  using Ctx = Callable<R, A...>;
-  template <class F> static Fn Make(F &&Callable) {
-    return Fn(std::forward<F>(Callable));
-  }
+  template <class S> using CtxFor = Callable<S, R, A...>;
 };
 
 template <class R, class C, class... A>
 struct OperatorSig<R (C::*)(A...) const> {
   using Fn = std::function<R(A...)>;
-  using Ctx = Callable<R, A...>;
-  template <class F> static Fn Make(F &&Callable) {
-    return Fn(std::forward<F>(Callable));
-  }
+  template <class S> using CtxFor = Callable<S, R, A...>;
 };
+
+template <class R, class C, class... A>
+struct OperatorSig<R (C::*)(A...) noexcept> : OperatorSig<R (C::*)(A...)> {};
+
+template <class R, class C, class... A>
+struct OperatorSig<R (C::*)(A...) const noexcept>
+    : OperatorSig<R (C::*)(A...) const> {};
 
 template <class F>
 struct Sig<F, std::void_t<decltype(&F::operator())>>
-    : OperatorSig<decltype(&F::operator())> {};
+    : OperatorSig<decltype(&F::operator())> {
+  using Stored = F;
+  using Ctx =
+      typename OperatorSig<decltype(&F::operator())>::template CtxFor<F>;
+  template <class G> static Stored Make(G &&Callable) {
+    return Stored(std::forward<G>(Callable));
+  }
+};
 
 template <class F>
 using SigOf = Sig<std::remove_cv_t<std::remove_reference_t<F>>>;
@@ -321,8 +320,7 @@ template <class F> Target MakeCall(F &&Callable, std::string Name) {
                 "function pointer, a member function pointer, or a lambda or "
                 "functor with a single non-template operator(); a generic "
                 "lambda has none");
-  auto Ctx = std::make_shared<C>();
-  Ctx->Fn = S::Make(std::forward<F>(Callable));
+  auto Ctx = std::make_shared<C>(S::Make(std::forward<F>(Callable)));
   Ctx->Name = std::move(Name);
   C::FillTokens(Ctx->Tokens);
   Target Built;

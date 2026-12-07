@@ -2739,6 +2739,76 @@ void TestBuilderConveniences() {
         "the batch publishes its function, class and enum together");
 }
 
+// obj:Method() runs through __namecall. It has to behave exactly like looking
+// the method up and calling it, for every kind of member.
+void TestMethodCalls() {
+  Fixture F;
+  luna::BindingRegistry Registry = F.State.Bindings();
+  double Waited = 0.0;
+  luna::ClassBuilder<Root> Roots =
+      Registry.RegisterClass<Root>("Root", luna::StableTypeKey("t.Root"));
+  Roots.Factory("new", [] { return Root{}; })
+      .Method("Doubled", &Root::Doubled)
+      .Method("Pick",
+              [](const Root &, double) { return std::string("number"); })
+      .Method("Pick", [](const Root &, bool) { return std::string("boolean"); })
+      .Method("Pause",
+              [&Waited](Root &Self, double Seconds) {
+                Waited += Seconds;
+                Self.Value += 1.0;
+                luna::Suspend(Seconds);
+              })
+      .Property("Value", [](const Root &Self) { return Self.Value; });
+  Check(Roots.Commit().IsSuccess(), "a class with methods commits");
+
+  luna::ClassBuilder<Child> Children =
+      Registry.RegisterClass<Child>("Child", luna::StableTypeKey("t.Child"));
+  Children.Factory("new", [] { return Child{}; });
+  Children.BaseOf<Root>("Root");
+  Check(Children.Commit().IsSuccess(), "a derived class commits");
+
+  std::string Error;
+  auto Run = [&](const char *What, const char *Source) {
+    Error.clear();
+    Check(F.Run(Source, &Error), std::string(What) + ": " + Error);
+  };
+  Run("a method call", "assert(Root.new():Doubled() == 2)");
+  Run("a method read as a value and called",
+      "local r = Root.new()\nlocal f = r.Doubled\nassert(f(r) == 2)");
+  Run("an overloaded method picks by type",
+      "local r = Root.new()\n"
+      "assert(r:Pick(1) == 'number' and r:Pick(true) == 'boolean')");
+  Run("an inherited method on a derived instance",
+      "assert(Child.new():Doubled() == 2)");
+  Run("IsA through a method call",
+      "local c = Child.new()\nassert(c:IsA('Root') and not c:IsA('Bag'))");
+  Run("the same name on two classes",
+      "assert(Root.new():Doubled() == 2 and Child.new():Doubled() == 2)");
+
+  Run("a method that waits suspends the chunk",
+      "local r = Root.new()\nr:Pause(0.5)\nr:Pause(0.25)\n"
+      "assert(r.Value == 3)");
+  Check(Waited == 0.75, "both waits ran");
+
+  Check(!F.Run("Root.new():Missing()", &Error), "a missing method fails");
+  Check(Error.find("Missing") != std::string::npos,
+        "the failure names the missing method: " + Error);
+  Check(!F.Run("Root.new():Value()", &Error),
+        "a property called as a method fails like calling its value");
+  Check(!F.Run("\nRoot.new():Pick('text')", &Error) &&
+            Error.find(":2:") != std::string::npos,
+        "a failed method call reports the script line: " + Error);
+
+  // A later commit adds a method; calls made before must not hide it.
+  Run("a method call before the class is extended",
+      "assert(Root.new():Doubled() == 2)");
+  luna::ClassBuilder<Root> More = Registry.RegisterClass<Root>("Root");
+  More.Method("Tripled", [](const Root &Self) { return Self.Value * 3.0; });
+  Check(More.Commit().IsSuccess(), "the class is extended");
+  Run("a method added by a later commit",
+      "local r = Root.new()\nassert(r:Tripled() == 3 and r:Doubled() == 2)");
+}
+
 int main() {
   // Unbuffered, so the last line printed survives a crash.
   std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -2807,6 +2877,7 @@ int main() {
   TestSandboxOption();
   TestResultHelpers();
   TestBuilderConveniences();
+  TestMethodCalls();
   std::printf("\n%d checks, %d failure%s\n", Cases, Failures,
               Failures == 1 ? "" : "s");
   return Failures == 0 ? 0 : 1;

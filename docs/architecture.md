@@ -42,13 +42,15 @@ The boundary rule: nothing a consumer includes names a Luau *type* in its own de
 
 `Add(2, 3)` from a script:
 
-1. Luau calls the closure `Callable<double, double, double>::Call`. Its one upvalue is a userdata holding the `Callable`.
+1. Luau calls the closure `CallableTrampoline`. Its one upvalue is a userdata holding the `Callable`, whose header names the thunk to run, here `Callable<F, double, double, double>::Dispatch`.
 2. `Dispatch` runs `InvokeCall` inside a `try`. Each parameter is read by `ReadSlot<A>` at its stack position, using the class ids resolved when the callable was linked. A bad argument sets an error string.
-3. The erased `std::function` runs. `CallAndWrite` pushes its return with `WriteReturn`: a pair or tuple becomes several values, a class by value is moved into new userdata, a reference is borrowed.
+3. The stored callable runs. A `Callable` keeps the lambda, function pointer or member-pointer wrapper itself as `F`, not a `std::function`, so a lambda body can be inlined into `Dispatch`. `CallAndWrite` pushes its return with `WriteReturn`: a pair or tuple becomes several values, a class by value is moved into new userdata, a reference is borrowed.
 4. If the callable called `luna::Suspend`, `SuspensionRequested` is set. `Dispatch` checks that the call is in a yieldable coroutine, lets `CompleteSuspension` record when the task wakes, and returns `lua_yield`.
 5. An exception, or an argument error, becomes `luaL_error` carrying the function's name. The suspension request is cleared first, so it cannot leak into the next call.
 
 A member read, `s.Width`, goes through the class's `__index` closure. Its upvalues are the members table, the class name and an optional fallback. A method is returned as a closure; a property or field is stored as a bare callable, so `__index` reads its thunk from the userdata header and calls it in place.
+
+A method call, `s:Resize(2)`, goes through `__namecall` instead, which saves the `__index` call and the closure call. `ClassNamecall` looks the method up in `ClassInfo::Methods`, keyed by the address of the interned name that `lua_namecallatom` reports, and runs its thunk in place on the stack as the script left it. The map holds bound callables, overload sets and plain C functions such as `IsA`. It is rebuilt the first time it is used after the model's generation moves on, which happens on every commit and rollback. Every context it has held stays anchored in a per-class table, so a method replaced while it runs is not collected under it. Anything not in the map is resolved through `__index`, the closure's one upvalue, and called with `lua_call`; such a call cannot yield.
 
 ## The class model
 
@@ -97,7 +99,7 @@ A Lua error inside the guard comes back as `registration failed: ...`, so `Commi
 
 `MakeCall` erases any callable into a `Target`: a `Push` function that makes a closure, a `Context` function that makes the bare callable, the `Thunk` that invokes it, an `Accept` thunk for overloads, the arity, the required count, and `Needs`, the class tokens in the signature.
 
-Registering a name a second time builds an **overload set**: one closure whose upvalues are the candidates. `OverloadDispatch` calls each candidate's `Accept` in order and invokes the first that passes. `Accept` is `AcceptValue`, the strict test that never converts or mutates the stack.
+Registering a name a second time builds an **overload set**: one closure whose upvalues are the candidates, which keep them alive, and whose `OverloadSet` also holds each candidate's context. `OverloadThunk` calls each candidate's `Accept` in order and invokes the first that passes; `OverloadDispatch` is the closure around it, and `__namecall` calls `OverloadThunk` directly. `Accept` is `AcceptValue`, the strict test that never converts or mutates the stack.
 
 ## The scheduler
 

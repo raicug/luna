@@ -24,6 +24,12 @@ public:
   double B = 0.0;
 };
 
+class Counter {
+public:
+  double Total = 0.0;
+  double Add(double Amount) { return Total += Amount; }
+};
+
 class Node {
 public:
   double P[100]{};
@@ -36,6 +42,8 @@ struct luna::detail::RegisteredClassTrait<Vector3> : std::true_type {};
 template <>
 struct luna::detail::RegisteredClassTrait<Small> : std::true_type {};
 template <> struct luna::detail::RegisteredClassTrait<Node> : std::true_type {};
+template <>
+struct luna::detail::RegisteredClassTrait<Counter> : std::true_type {};
 
 namespace {
 struct Result {
@@ -159,6 +167,42 @@ void PropertyRead() {
 
   Results.push_back(
       Result{"property read, 100-member class", BoundNs, RawNs, 45.0});
+}
+
+void MethodCall() {
+  constexpr std::size_t kIterations = 500000;
+  double BoundNs = 0.0;
+  {
+    luna::State State;
+    luna::BindingRegistry Registry = State.Bindings();
+    luna::ClassBuilder<Counter> Counters = Registry.RegisterClass<Counter>(
+        "Counter", luna::StableTypeKey("bench.Counter"));
+    Counters.Factory("new", []() { return Counter{}; })
+        .Method("Add", &Counter::Add);
+    if (!Counters.Commit().IsSuccess())
+      return;
+
+    BoundNs = Measure(kIterations, [&State]() {
+      (void)State.Execute("local c = Counter.new()\n"
+                          "for i = 1, 500000 do c:Add(1) end");
+    });
+  }
+
+  double RawNs = 0.0;
+  {
+    luna::State State;
+    RawNs = Measure(kIterations, [&State]() {
+      (void)State.Execute(
+          "local Counter = {}\n"
+          "Counter.__index = Counter\n"
+          "function Counter:Add(n) self.Total += n return self.Total end\n"
+          "local c = setmetatable({Total = 0}, Counter)\n"
+          "for i = 1, 500000 do c:Add(1) end");
+    });
+  }
+
+  Results.push_back(
+      Result{"method call, member function", BoundNs, RawNs, 60.0});
 }
 
 void VectorAdd() {
@@ -337,6 +381,7 @@ int main(int Argc, char **Argv) {
               kRuns);
 
   PropertyRead();
+  MethodCall();
   VectorAdd();
   OwnedValueTable();
   YieldResume();

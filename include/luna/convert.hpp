@@ -768,9 +768,9 @@ int CallAndWrite(lua_State *L, F &Fn, Slots &Stored,
   }
 }
 
-template <class R, class... A>
-int InvokeCall(lua_State *L, std::function<R(A...)> &Fn, const TypeId *ArgIds,
-               const TypeId *, const char *Name, std::string &Error) {
+template <class R, class... A, class F>
+int InvokeCall(lua_State *L, F &Fn, const TypeId *ArgIds, const char *Name,
+               std::string &Error) {
   using Args = std::tuple<A...>;
   using Slots = std::tuple<SlotType<A>...>;
   Slots Stored{};

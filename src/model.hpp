@@ -35,6 +35,22 @@ struct ClassInfo {
   int PublicRef = LUA_NOREF;
   int SettersRef = LUA_NOREF;
   Target IndexFallback;
+  // Instances are tagged userdata with tag Id; see Model::ClaimTag.
+  bool Tagged = false;
+
+  // What __namecall dispatches through: the bound methods in the members
+  // table, keyed by the address of their interned name, which is the address
+  // lua_namecallatom reports. Rebuilt lazily once the model's generation moves
+  // on; MethodAnchorsRef keeps every context it ever held alive, so a method
+  // replaced while it is running is not collected under it.
+  struct MethodSlot {
+    InvokeThunk Thunk = nullptr;
+    void *Context = nullptr;
+    lua_CFunction Plain = nullptr;
+  };
+  std::unordered_map<const void *, MethodSlot> Methods;
+  std::uint64_t MethodsGeneration = 0;
+  int MethodAnchorsRef = LUA_NOREF;
 };
 
 class Model {
@@ -68,6 +84,21 @@ public:
                               void *&Pointer) const noexcept;
 
   void Release() noexcept;
+
+  // Whether Id can become a userdata tag. Each tag is claimed once per VM,
+  // because Luau cannot rebind a tag's metatable.
+  bool ClaimTag(TypeId Id) noexcept {
+    if (Id == NoType || Id >= LUA_UTAG_LIMIT || TagsClaimed[Id])
+      return false;
+    TagsClaimed[Id] = true;
+    return true;
+  }
+
+  // Moves on whenever a class table may have changed, so caches built from
+  // them (ClassInfo::Methods) know to rebuild.
+  [[nodiscard]] std::uint64_t Generation() const noexcept {
+    return Generation_;
+  }
 
   // A commit marks the model, logs what it changes, and either seals the log or
   // rolls everything back, so a commit that fails half way publishes nothing.
@@ -107,6 +138,8 @@ public:
 
 private:
   lua_State *L = nullptr;
+  std::uint64_t Generation_ = 1;
+  bool TagsClaimed[LUA_UTAG_LIMIT]{};
   std::deque<std::string> Names;
   std::unordered_map<std::string_view, int> Interned;
   std::deque<ClassInfo> Classes;

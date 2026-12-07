@@ -156,6 +156,10 @@ inline Model *ModelFromLua(lua_State *L) noexcept {
 }
 
 int ClassIndex(lua_State *L);
+int ClassNamecall(lua_State *L);
+void DestroyTaggedObject(lua_State *L, void *Memory);
+int OverloadDispatch(lua_State *L);
+int OverloadThunk(lua_State *L, void *Set);
 int ClassNewIndex(lua_State *L);
 int ClassIsA(lua_State *L);
 int ClassIter(lua_State *L);

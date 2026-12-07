@@ -149,6 +149,8 @@ void SetResolvable(Model &World, lua_State *L, int TableRef,
 struct OverloadSlot {
   InvokeThunk Thunk = nullptr;
   AcceptThunk Accept = nullptr;
+  // The candidate's context, kept alive by the closure's upvalues.
+  void *Context = nullptr;
 };
 
 struct OverloadSet {
@@ -160,17 +162,14 @@ struct OverloadSet {
 void DestroyOverloadSet(void *Memory) {
   static_cast<OverloadSet *>(Memory)->~OverloadSet();
 }
+} // namespace
 
-int OverloadDispatch(lua_State *L) {
-  auto *Set =
-      static_cast<OverloadSet *>(lua_touserdata(L, lua_upvalueindex(1)));
-  const int Count = static_cast<int>(Set->Slots.size());
-  for (int Index = 0; Index < Count; ++Index) {
-    void *Context = lua_touserdata(L, lua_upvalueindex(Index + 2));
-    const OverloadSlot &Slot = Set->Slots[static_cast<std::size_t>(Index)];
-    if (Slot.Accept && !Slot.Accept(L, Context))
+int OverloadThunk(lua_State *L, void *Context) {
+  auto *Set = static_cast<OverloadSet *>(Context);
+  for (const OverloadSlot &Slot : Set->Slots) {
+    if (Slot.Accept && !Slot.Accept(L, Slot.Context))
       continue;
-    return Slot.Thunk(L, Context);
+    return Slot.Thunk(L, Slot.Context);
   }
 
   // A method's receiver is not one of its arguments, so it is not counted here.
@@ -179,6 +178,11 @@ int OverloadDispatch(lua_State *L) {
              Given, Given == 1 ? "" : "s");
 }
 
+int OverloadDispatch(lua_State *L) {
+  return OverloadThunk(L, lua_touserdata(L, lua_upvalueindex(1)));
+}
+
+namespace {
 // Pushes the value for a callable and reports whether it now heads an overload
 // set. The first registration pushes the callable itself, so a name that is not
 // overloaded costs nothing at call time.
@@ -207,10 +211,9 @@ bool PushCallableValue(lua_State *L, Model &World, std::string_view Qualified,
   Set->ArityOffset = ArityOffset;
   Set->Slots.reserve(List.size());
   for (Target &Candidate : List)
-    Set->Slots.push_back(OverloadSlot{Candidate.Thunk, Candidate.Accept});
-
-  for (Target &Candidate : List)
-    Candidate.Context(L, Candidate.Ctx.get());
+    Set->Slots.push_back(
+        OverloadSlot{Candidate.Thunk, Candidate.Accept,
+                     Candidate.Context(L, Candidate.Ctx.get())});
 
   luna::detail::PushClosure(L, &OverloadDispatch, nullptr,
                             static_cast<int>(List.size()) + 1);
@@ -421,6 +424,13 @@ void LinkBatch(Runtime &R, Batch &Pending, std::string &Error) {
       else
         lua_pushnil(L);
       luna::detail::PushClosure(L, &ClassIndex, nullptr, 3);
+      // obj:Method() goes through __namecall, which finds a bound method
+      // without the __index call and the closure call. Anything it does not
+      // recognise falls back to this __index, its one upvalue.
+      lua_pushvalue(L, -1);
+      luna::detail::PushClosure(L, &ClassNamecall, nullptr, 1);
+      World.RememberSlot(MetaIndex, "__namecall");
+      lua_setfield(L, MetaIndex, "__namecall");
       World.RememberSlot(MetaIndex, "__index");
       lua_setfield(L, MetaIndex, "__index");
       PushRef(L, Info->SettersRef);
@@ -436,6 +446,17 @@ void LinkBatch(Runtime &R, Batch &Pending, std::string &Error) {
 
     int MetatableRef = Info->MetatableRef;
     if (Fresh) {
+      // A class whose id fits a userdata tag has the VM attach its metatable
+      // as each instance is made, which skips a registry read and a
+      // setmetatable per instance. A tag is bound for the life of the VM, so
+      // an id reused after a rolled-back commit keeps the untagged path.
+      if (World.ClaimTag(Info->Id)) {
+        lua_pushvalue(L, -1);
+        lua_setuserdatametatable(L, static_cast<int>(Info->Id));
+        lua_setuserdatadtor(L, static_cast<int>(Info->Id),
+                            &DestroyTaggedObject);
+        Info->Tagged = true;
+      }
       MetatableRef = luna::detail::PinTop(L);
       Info->MetatableRef = MetatableRef;
     } else {

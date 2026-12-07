@@ -28,6 +28,17 @@ void DestroyObject(void *Memory) {
 
 // The caller already resolved the class, so the model is not consulted again.
 Object *NewObject(lua_State *L, const ClassInfo &Info, ObjectTag Tag) {
+  if (Info.Tagged) {
+    // The VM attaches the class metatable and the destructor from the tag.
+    void *Memory = lua_newuserdatataggedwithmetatable(
+        L, sizeof(Object), static_cast<int>(Info.Id));
+    auto *Instance = new (Memory) Object{};
+    Instance->Magic = kObjectMagic;
+    Instance->ClassId = Info.Id;
+    Instance->Tag = static_cast<std::uint8_t>(Tag);
+    return Instance;
+  }
+
   void *Memory = lua_newuserdatadtor(L, sizeof(Object), &DestroyObject);
   auto *Instance = new (Memory) Object{};
   Instance->Magic = kObjectMagic;
@@ -60,6 +71,10 @@ bool IsUsable(const Object *Instance) {
   return Control->Alive.load(std::memory_order_acquire);
 }
 } // namespace
+
+void DestroyTaggedObject(lua_State *, void *Memory) {
+  DestroyObject(Memory);
+}
 
 bool IsObjectUsable(const Object *Instance) noexcept {
   return Instance && IsUsable(Instance);
@@ -296,6 +311,103 @@ int ClassIndex(lua_State *L) {
 
   lua_pop(L, 1);
   return IndexFallback(L);
+}
+
+namespace {
+// Rebuilds Info.Methods from its members table. Only bound callables and plain
+// C functions go in: they read their arguments from the stack as it is, so
+// __namecall can run them in place. A C closure with upvalues of its own
+// cannot, because inside __namecall the upvalues are __namecall's.
+void RebuildMethods(lua_State *L, Model &World, ClassInfo &Info) {
+  Info.Methods.clear();
+  Info.MethodsGeneration = World.Generation();
+  if (Info.MembersRef == LUA_NOREF)
+    return;
+
+  lua_checkstack(L, 8);
+  if (Info.MethodAnchorsRef == LUA_NOREF) {
+    lua_newtable(L);
+    Info.MethodAnchorsRef = PinTop(L);
+  }
+  lua_rawgeti(L, LUA_REGISTRYINDEX, Info.MethodAnchorsRef);
+  const int Anchors = lua_gettop(L);
+  lua_rawgeti(L, LUA_REGISTRYINDEX, Info.MembersRef);
+  const int Members = lua_gettop(L);
+
+  lua_pushnil(L);
+  while (lua_next(L, Members) != 0) {
+    // Key at -2, value at -1.
+    if (lua_type(L, -2) == LUA_TSTRING && lua_iscfunction(L, -1)) {
+      const lua_CFunction Function = lua_tocfunction(L, -1);
+      ClassInfo::MethodSlot Slot;
+      const bool Bound =
+          Function == &CallableTrampoline || Function == &OverloadDispatch;
+      if (Bound && lua_getupvalue(L, -1, 1)) {
+        void *Context = lua_touserdata(L, -1);
+        lua_pop(L, 1);
+        if (Context) {
+          Slot.Context = Context;
+          Slot.Thunk = Function == &OverloadDispatch
+                           ? &OverloadThunk
+                           : static_cast<CallableHeader *>(Context)->Thunk;
+        }
+      } else if (!Bound && !lua_getupvalue(L, -1, 1)) {
+        Slot.Plain = Function;
+      } else if (!Bound) {
+        lua_pop(L, 1);
+      }
+
+      if (Slot.Thunk || Slot.Plain) {
+        // Interned, so this is the same address lua_namecallatom reports for
+        // the name, and the members table keeps the string alive.
+        Info.Methods[static_cast<const void *>(lua_tostring(L, -2))] = Slot;
+        lua_pushlightuserdata(L, Slot.Context
+                                     ? Slot.Context
+                                     : reinterpret_cast<void *>(Slot.Plain));
+        lua_pushvalue(L, -2);
+        lua_rawset(L, Anchors);
+      }
+    }
+    lua_pop(L, 1);
+  }
+  lua_settop(L, Anchors - 1);
+}
+} // namespace
+
+// obj:Name(...) on an instance. The receiver and arguments are already where a
+// bound method reads them, so a method found in the class's method map runs in
+// place. Anything else resolves the way obj.Name would, through __index (the
+// one upvalue), and is called with the same arguments.
+int ClassNamecall(lua_State *L) {
+  const char *Name = lua_namecallatom(L, nullptr);
+  if (Name && lua_type(L, 1) == LUA_TUSERDATA) {
+    const auto *Instance = static_cast<const Object *>(lua_touserdata(L, 1));
+    Model *World =
+        Instance && Instance->Magic == kObjectMagic ? ModelFromLua(L) : nullptr;
+    if (ClassInfo *Info = World ? World->Class(Instance->ClassId) : nullptr) {
+      if (Info->MethodsGeneration != World->Generation())
+        RebuildMethods(L, *World, *Info);
+      const auto Found = Info->Methods.find(static_cast<const void *>(Name));
+      if (Found != Info->Methods.end()) {
+        const ClassInfo::MethodSlot Slot = Found->second;
+        return Slot.Plain ? Slot.Plain(L) : Slot.Thunk(L, Slot.Context);
+      }
+    }
+  }
+
+  if (!Name)
+    luaL_error(L, "__namecall is only for method calls");
+
+  const int Arguments = lua_gettop(L);
+  lua_pushvalue(L, lua_upvalueindex(1));
+  lua_pushvalue(L, 1);
+  lua_pushstring(L, Name);
+  lua_call(L, 2, 1);
+  if (lua_isnil(L, -1))
+    luaL_error(L, "attempt to call a nil value (method '%s')", Name);
+  lua_insert(L, 1);
+  lua_call(L, Arguments, LUA_MULTRET);
+  return lua_gettop(L);
 }
 
 int ClassNewIndex(lua_State *L) {

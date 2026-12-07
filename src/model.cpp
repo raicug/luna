@@ -34,6 +34,10 @@ void Model::Release() noexcept {
       luna::detail::Unpin(L, Entry.SettersRef);
     if (Entry.PublicRef != LUA_NOREF)
       luna::detail::Unpin(L, Entry.PublicRef);
+    if (Entry.MethodAnchorsRef != LUA_NOREF)
+      luna::detail::Unpin(L, Entry.MethodAnchorsRef);
+    Entry.MethodAnchorsRef = LUA_NOREF;
+    Entry.Methods.clear();
     Entry.MetatableRef = LUA_NOREF;
     Entry.MembersRef = LUA_NOREF;
     Entry.SettersRef = LUA_NOREF;
@@ -345,6 +349,7 @@ void Model::RememberBase(const ClassInfo &Info) {
 }
 
 void Model::Seal() noexcept {
+  ++Generation_;
   if (L) {
     for (const SlotUndo &Entry : SlotLog_) {
       if (Entry.Previous != LUA_NOREF)
@@ -364,6 +369,7 @@ void Model::Seal() noexcept {
 }
 
 void Model::LockClasses(bool Readonly) {
+  ++Generation_;
   if (!L)
     return;
   for (const ClassInfo &Entry : Classes) {
@@ -456,8 +462,9 @@ void Model::Rollback(const Checkpoint &Before) {
   while (Classes.size() > Before.Classes) {
     ClassInfo &Doomed = Classes.back();
     if (L) {
-      for (const int Ref : {Doomed.MetatableRef, Doomed.MembersRef,
-                            Doomed.SettersRef, Doomed.PublicRef}) {
+      for (const int Ref :
+           {Doomed.MetatableRef, Doomed.MembersRef, Doomed.SettersRef,
+            Doomed.PublicRef, Doomed.MethodAnchorsRef}) {
         if (Ref != LUA_NOREF)
           luna::detail::Unpin(L, Ref);
       }
