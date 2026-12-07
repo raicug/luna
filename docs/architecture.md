@@ -23,18 +23,25 @@ How luna is put together behind the public headers. Read this when you are chang
 | `value.hpp` | `Value`, `OwnedValue`, `ValuePack`, `ArgumentPack` |
 | `convert.hpp` | The codec: `ReadValue`, `WriteValue`, `AcceptValue`, the object layout |
 | `bound.hpp` | `Callable`, `Target`, `Delegate`, the builders and `BindingRegistry` |
-| `state.hpp` | `State`, `StateOptions`, `Chunk`, `ReflectionSnapshot` |
+| `state.hpp` | `State`, `StateOptions`, `Chunk`, `ReflectionSnapshot`, `TaskHandle`, `ModuleWatcher` |
 | `signal.hpp` | `Signal`, `Connection`, `FireReport`, `RegisterSignal` |
+| `stats.hpp` | `RuntimeStatistics`, `CallStatistic`, `ProfilerOptions`, `ProfileReport` |
+| `debug.hpp` | `Debugger`, `PausedScript`, `Breakpoint`, `StackFrame`, `DebugVariable` |
+| `async.hpp` | `Promise`, `Async`, `FromFuture`, and the codec that makes a returned promise wait |
 | `src/runtime.hpp` | `Runtime`: the VM, scheduler, memory arena and guard |
 | `src/model.*` | `Model`: classes, symbols, overload lists and the undo log |
 | `src/registry.cpp` | `Commit`: validation, linking, rollback |
 | `src/userdata.cpp` | Instances and the metamethods behind a class |
 | `src/convert.cpp` | `OwnedValue` and `ArgumentPack` implementations |
 | `src/state.cpp` | The scheduler, `Chunk`, hooks and the guarded call |
-| `src/state.cpp` (modules) | `SetModuleLoader`, `DirectoryLoader`: `require` is a Luau closure over a host `load` function, so a module body runs in the requiring task |
+| `src/state.cpp` (modules) | `SetModuleLoader`, `DirectoryLoader`, `ReloadModule`, `ModuleWatcher`: `require` and `reload` are Luau closures over a host `load` function and a cache table the host also holds, so a module body runs in the requiring task |
+| `src/state.cpp` (task handles) | `TaskRecord`, `SpawnTask`, `Track`, `Await`, `Chunk::Start` |
+| `src/stats.cpp` | `Statistics`, call statistics (the callable list and the counting thunk), the profiler |
+| `src/debug.cpp` | The debugger: chunk tracking, breakpoints, the hooks, stepping, `PausedScript` |
+| `src/async.cpp` | `PromiseCore`: settling, awaiting, the wake a settle posts |
 | `src/tasklib.cpp` | `RegisterTaskLibrary`: `task.*` on top of `StartTask` |
 | `src/signals.cpp` | `ScriptSignal`, `ScriptConnection`, `RegisterScriptSignals` |
-| `src/docs.cpp` | `.d.luau` generation |
+| `src/docs.cpp` | `.d.luau` generation from the symbols' types |
 
 The boundary rule: nothing a consumer includes names a Luau *type* in its own declarations except through `lua_State *` in codec templates. `tests/boundary.cpp` compiles each public header alone to enforce that.
 
@@ -97,9 +104,11 @@ A Lua error inside the guard comes back as `registration failed: ...`, so `Commi
 
 ## Callables and overloads
 
-`MakeCall` erases any callable into a `Target`: a `Push` function that makes a closure, a `Context` function that makes the bare callable, the `Thunk` that invokes it, an `Accept` thunk for overloads, the arity, the required count, and `Needs`, the class tokens in the signature.
+`MakeCall` erases any callable into a `Target`: a `Push` function that makes a closure, a `Context` function that makes the bare callable, the `Thunk` that invokes it, an `Accept` thunk for overloads, the arity, the required count, `Needs`, the class tokens in the signature, and `Describe`, which writes the signature as Luau types when reflection asks.
 
-Registering a name a second time builds an **overload set**: one closure whose upvalues are the candidates, which keep them alive, and whose `OverloadSet` also holds each candidate's context. `OverloadThunk` calls each candidate's `Accept` in order and invokes the first that passes; `OverloadDispatch` is the closure around it, and `__namecall` calls `OverloadThunk` directly. `Accept` is `AcceptValue`, the strict test that never converts or mutates the stack.
+Every context pushed into a state is linked onto the runtime's list of callables (`ListCallable`), through `Prev` and `Next` in its `CallableHeader`, and unlinks itself when it is collected. Call statistics walk that list: each header's `Thunk` becomes a counting thunk and the original moves to `Original`, and switching off puts it back. `CallableTrampoline`, `__index`, `__namecall` and overload sets all call through the header's `Thunk`, so they all see the swap; `__namecall`'s method map is rebuilt because the model's generation moves on.
+
+Registering a name a second time builds an **overload set**: one closure whose upvalues are the candidates, which keep them alive, and whose `OverloadSet` also holds each candidate's context. `OverloadThunk` calls each candidate's `Accept` in order and invokes the first that passes, through the candidate's header; `OverloadDispatch` is the closure around it, and `__namecall` calls `OverloadThunk` directly. `Accept` is `AcceptValue`, the strict test that never converts or mutates the stack.
 
 ## The scheduler
 
@@ -114,11 +123,17 @@ Registering a name a second time builds an **overload set**: one closure whose u
 - `PumpScope` counts active scheduler loops. `CompactTasks` reclaims finished entries in place, and only when that count is zero.
 - `CompleteSuspension` turns a `Suspend` or `Wait` request into a wake time or a wait key on the task that owns the **yielding coroutine**. A coroutine the script made (`coroutine.wrap`) has no task yet, so `Adopt` pins it and adds one, and from then on the scheduler resumes it directly. Its first resumer simply sees it yield.
 - `StartTask` is the one way a function becomes a task. It makes the coroutine under the guard, lets the caller push the function and arguments (the preparing lambda is called in place, through a function pointer, not copied into a `std::function`), and either runs it to its first yield (`Now`) or leaves it for a `Tick` (`Next`, `After`). `Delegate::Spawn` and `task.spawn` both use it.
-- A task can ask for the elapsed time on resume (`SuspendMeasured`), or be resumed with values (`Wake`). `PostWake` queues a wake under a mutex; `DrainInbox` applies it on the state's thread at the start of `Tick` and each `Execute` pass.
+- A task can ask for the elapsed time on resume (`SuspendMeasured`), or be resumed with values (`Wake`). A values function that returns `-1` makes `ResumeTask` resume with `lua_resumeerror`, so the parked call raises the value it pushed. `PostWake` queues a wake in the `Mailbox`, a shared object the runtime holds, under its mutex; `DrainInbox` applies it on the state's thread at the start of `Tick` and each `Execute` or `Await` pass. A promise holds the mailbox too, so settling it after the state is gone posts into a closed mailbox and nothing happens.
+- A task with a `TaskRecord` (a `TaskHandle` is waiting on it) has its outcome written there by `PumpOnce` as it finishes, its return values read off the finished coroutine's stack. `ReleaseTask` marks a record still running as cancelled.
+- A debugger that steps breaks out of the interpreter with `lua_break`; `ResumeTask` sees `LUA_BREAK` and resumes the task again at once. See [Debugging](debugging.md#stepping).
 
 ## Interrupts and budgets
 
-`lua_Callbacks::interrupt` is installed lazily: at construction when a budget is set, otherwise on the first `RequestInterrupt`. The hook ignores collector steps, decrements the budget, checks the atomic stop flag, and raises the reason with `lua_error` after making room on the stack. The reason string is behind a mutex.
+`lua_Callbacks::interrupt` is installed lazily: at construction when a budget is set, otherwise on the first `RequestInterrupt`, `StartProfiler` or `Debugger::RequestPause`. The hook ignores collector steps, decrements the budget, checks the atomic stop flag, and raises the reason with `lua_error` after making room on the stack. The reason string is behind a mutex. With no stop pending, it takes a profiler sample when one is due and serves a debugger's pause request; each is a null check when unused. `DisarmInterruptIfIdle` takes the hook away when the profiler stops or a pause is served and nothing else needs it, then checks the stop flag again, so a `RequestInterrupt` racing it from another thread is never lost.
+
+## The debugger
+
+A `DebugCore` exists only after `State::Debug()`. While it does, `CompileInto` compiles at debug level 2 and records each loaded chunk's function in a weak-keyed table, so `lua_breakpoint` can patch it when a breakpoint is set, then or later. `debugbreak` and `debugstep` are installed with it; they cost nothing until a patched instruction or a single-stepping thread calls them. A pause runs the host's handler synchronously inside the hook. Reading frames, locals and upvalues, and evaluating, run in a protected call on the paused thread, so a failure comes back as text.
 
 ## Delegates
 
@@ -139,8 +154,8 @@ A `Delegate` stores the *main thread* of the state and a registry ref, not the c
 | Content-hashed 256-bit type and symbol ids | A dense counter is enough; nothing persists an id |
 | A parallel descriptor model | The codec is templates, so there is no second description of a type to keep in step |
 | `Freeze` and generation-keyed caches | Luau's own tables are the lookup, and a `vector` indexes by slot |
-| A module lifecycle | Nothing unloads a module |
-| `AsyncTask` / `std::future` returns | The scheduler and `Suspend` cover waiting |
+| A module lifecycle beyond reload | `ReloadModule` and `UnloadModule` cover editing a running program; nothing tracks which module requires which |
+| `std::future` returns | A blocking `get()` cannot be waited on without a thread; `FromFuture` makes that thread explicit and returns a `Promise` |
 | `ReturnPack`, `ExecutionPolicy` | `ValuePack` and `StateOptions` cover them |
 | Annotation macros | Everything is declared through builders |
 | Structural type conversion | A type is a scalar, a string, a container, or a registered class |

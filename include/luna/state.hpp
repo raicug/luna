@@ -4,8 +4,11 @@
 
 #include <luna/bound.hpp>
 #include <luna/fwd.hpp>
+#include <luna/stats.hpp>
 #include <luna/value.hpp>
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -13,12 +16,18 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace luna {
+class Debugger;
+class TaskHandle;
+
 namespace detail {
 class Model;
 struct Runtime;
 struct ChunkState;
+struct TaskRecord;
+struct WatchState;
 bool PushChunkFunction(lua_State *L, const Chunk &Loaded);
 
 bool GlobalGet(State &Owner, std::string_view Path,
@@ -128,6 +137,70 @@ using ModuleLoader =
 // segment finds nothing, so a script cannot read outside Root.
 [[nodiscard]] ModuleLoader DirectoryLoader(std::filesystem::path Root);
 
+// A DirectoryLoader that remembers which file each module came from, so the
+// host can ask which modules changed on disk and reload them:
+//
+//   for (const std::string &Name : Watcher.Changed())
+//     (void)State.ReloadModule(Name);
+//
+// Copies share what they remember.
+class ModuleWatcher {
+public:
+  explicit ModuleWatcher(std::filesystem::path Root);
+  [[nodiscard]] ModuleLoader Loader() const;
+  // Modules loaded through Loader() whose file has been written since, in name
+  // order. Loading a module again (a reload) records the new time.
+  [[nodiscard]] std::vector<std::string> Changed() const;
+
+private:
+  std::shared_ptr<detail::WatchState> Data;
+};
+
+enum class ReloadMode : std::uint8_t {
+  // A module that returned a table keeps that table, and its fields are
+  // replaced by the new body's: code holding the table sees the new functions.
+  // Any other value, or a frozen table, is replaced as with Replace.
+  Patch,
+  // Later requires return the new value; code holding the old one keeps it.
+  Replace,
+};
+
+enum class TaskStatus : std::uint8_t {
+  Running,
+  Succeeded,
+  Failed,
+  // Cancelled, or dropped without finishing (an adopted coroutine the script
+  // took back).
+  Cancelled,
+};
+
+// The host's view of one task: whether it finished, how, and what its function
+// returned. Copies share one record. Read it on the state's thread, or once
+// IsDone() is true.
+class TaskHandle {
+public:
+  TaskHandle() = default;
+  [[nodiscard]] bool IsValid() const noexcept { return Record != nullptr; }
+  [[nodiscard]] std::uint64_t Id() const noexcept;
+  [[nodiscard]] TaskStatus Status() const noexcept;
+  [[nodiscard]] bool IsDone() const noexcept {
+    return Status() != TaskStatus::Running;
+  }
+  [[nodiscard]] const ErrorDiagnostic *Error() const noexcept;
+  [[nodiscard]] const ValuePack &Results() const noexcept;
+  // Called on the state's thread when the task ends, or at once if it has.
+  void OnDone(std::function<void(const TaskHandle &)> Callback) const;
+  bool Cancel() const;
+
+private:
+  explicit TaskHandle(std::shared_ptr<detail::TaskRecord> Shared)
+      : Record(std::move(Shared)) {}
+  std::shared_ptr<detail::TaskRecord> Record;
+  friend class State;
+  friend class Chunk;
+  friend struct detail::TaskRecord;
+};
+
 class ReflectionSnapshot {
 public:
   ReflectionSnapshot() = default;
@@ -163,8 +236,12 @@ public:
   // it.
   [[nodiscard]] ExecutionResult Call() const;
   [[nodiscard]] ExecutionResult Call(const ValuePack &Arguments) const;
+  // Like Call, and the handle reports how the run ends and what it returned.
+  [[nodiscard]] TaskHandle Start(const ValuePack &Arguments = ValuePack()) const;
 
 private:
+  ExecutionResult Run(const ValuePack &Arguments,
+                      const std::shared_ptr<detail::TaskRecord> &Record) const;
   std::shared_ptr<detail::ChunkState> Data;
   friend class State;
   friend bool detail::PushChunkFunction(lua_State *, const Chunk &);
@@ -185,6 +262,7 @@ template <> struct CustomCodec<Chunk, void> {
       throw MarshalError("the chunk did not compile");
     return 1;
   }
+  static void Describe(std::string &Out) { Out += "(...any) -> ...any"; }
 };
 } // namespace detail
 
@@ -215,6 +293,16 @@ public:
   // a module that requires itself, directly or not, is an error. Calling this
   // again replaces the loader and keeps the modules already loaded.
   RegistrationResult SetModuleLoader(ModuleLoader Loader);
+  // Runs a loaded module's body again, through the loader, and updates what
+  // require returns; see ReloadMode for what happens to the old value. Driven
+  // like Execute: a body that waits advances the clock. On failure the module
+  // keeps its old value.
+  [[nodiscard]] ExecutionResult
+  ReloadModule(std::string_view Name, ReloadMode Mode = ReloadMode::Patch);
+  // Forgets a loaded module, so the next require runs it again. False if it was
+  // not loaded.
+  bool UnloadModule(std::string_view Name);
+  [[nodiscard]] std::vector<std::string> LoadedModules() const;
   [[nodiscard]] Chunk Load(std::string_view Source, std::string_view Name = "");
 
   template <class T> [[nodiscard]] Outcome<T> Get(std::string_view Path);
@@ -227,6 +315,20 @@ public:
   // it does not compile; every failure, that one included, goes to OnTaskError.
   [[nodiscard]] std::uint64_t Spawn(std::string_view Source,
                                     std::string_view Name = "");
+  // Like Spawn, and the handle reports how the task ends and what it returned.
+  // A source that does not compile gives a handle that has Failed.
+  [[nodiscard]] TaskHandle SpawnTask(std::string_view Source,
+                                     std::string_view Name = "");
+  // A handle for a task that is already running, whichever way it started
+  // (Spawn, Delegate::Defer, task.spawn). Invalid when no such task is alive.
+  [[nodiscard]] TaskHandle Track(std::uint64_t Handle);
+  // Runs the scheduler until the task ends, advancing the clock as Execute
+  // does. A task parked on a wake (a promise, a signal) waits up to Timeout of
+  // real time for another thread to post one; still parked then, the result
+  // is pending.
+  ExecutionResult Await(const TaskHandle &Task,
+                        std::chrono::milliseconds Timeout =
+                            std::chrono::milliseconds(0));
   void Tick(double DeltaSeconds);
   bool Cancel(std::uint64_t Handle);
   [[nodiscard]] std::uint32_t PendingTasks() const noexcept;
@@ -241,8 +343,26 @@ public:
   [[nodiscard]] SymbolRange Symbols() const;
   [[nodiscard]] ReflectionSnapshot Reflection() const;
 
-  // A .d.luau body for the registered symbols, with `any` for every type.
+  // A .d.luau body for the registered symbols: an extern type per class and a
+  // typed declaration per global.
   [[nodiscard]] std::string Definitions() const;
+
+  [[nodiscard]] RuntimeStatistics Statistics() const;
+  std::size_t CollectGarbage();
+  // Counts calls into every bound callable, those registered later included,
+  // until DisableCallStatistics. Off, a call costs nothing extra.
+  void EnableCallStatistics(CallStatisticsOptions Options = {});
+  void DisableCallStatistics();
+  [[nodiscard]] std::vector<CallStatistic> CallStatistics() const;
+  void ResetCallStatistics();
+  // Samples the running script's stack every Interval until StopProfiler.
+  // False if it is already running.
+  bool StartProfiler(ProfilerOptions Options = {});
+  ProfileReport StopProfiler();
+  [[nodiscard]] bool IsProfiling() const noexcept;
+  // The debugger for this state; made on first use. Breakpoints apply to
+  // chunks loaded after that.
+  [[nodiscard]] Debugger Debug();
   void Suspend(double DelaySeconds);
   void Wait(const void *Key);
   // Resumes the tasks parked on Key at the next Tick. Values, when given,
@@ -258,6 +378,8 @@ public:
   [[nodiscard]] detail::Runtime *GetRuntime() noexcept;
 
 private:
+  std::uint64_t SpawnWith(std::string_view Source, std::string_view Name,
+                          const std::shared_ptr<detail::TaskRecord> &Record);
   friend class BindingRegistry;
   friend class Chunk;
   friend struct detail::Runtime;

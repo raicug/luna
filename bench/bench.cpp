@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -448,6 +450,183 @@ void Concurrency() {
                            Leftover == 0 && Started == 8 ? 0.0 : 1.0, 0.0,
                            0.0});
 }
+
+// The opt-in tools ------------------------------------------------------------
+//
+// Each pair below runs one workload in a state where a tool was used and then
+// switched off (or is attached but idle) and in a plain state. The gate is on
+// the difference: a tool that is off must cost nothing on the call path. The
+// "on" workloads record what a tool costs while it runs.
+
+constexpr const char *kMethodLoop = "local c = Counter.new()\n"
+                                    "for i = 1, 500000 do c:Add(1) end";
+
+luna::State CounterState() {
+  luna::State State;
+  luna::ClassBuilder<Counter> Counters = State.Bindings().RegisterClass<Counter>(
+      "Counter", luna::StableTypeKey("bench.Counter"));
+  Counters.Factory("new", []() { return Counter{}; })
+      .Method("Add", &Counter::Add);
+  (void)Counters.Commit();
+  return State;
+}
+
+void CallStatisticsOff() {
+  constexpr std::size_t kIterations = 500000;
+  luna::State Used = CounterState();
+  Used.EnableCallStatistics();
+  (void)Used.Execute(kMethodLoop);
+  Used.DisableCallStatistics();
+  const double BoundNs =
+      Measure(kIterations, [&Used]() { (void)Used.Execute(kMethodLoop); });
+  luna::State Plain = CounterState();
+  const double RawNs =
+      Measure(kIterations, [&Plain]() { (void)Plain.Execute(kMethodLoop); });
+  Results.push_back(Result{"method call, call statistics used then off",
+                           BoundNs, RawNs, 10.0});
+}
+
+void CallStatisticsOn() {
+  constexpr std::size_t kIterations = 500000;
+  luna::State Counted = CounterState();
+  Counted.EnableCallStatistics();
+  const double BoundNs = Measure(
+      kIterations, [&Counted]() { (void)Counted.Execute(kMethodLoop); });
+  luna::State Plain = CounterState();
+  const double RawNs =
+      Measure(kIterations, [&Plain]() { (void)Plain.Execute(kMethodLoop); });
+  Results.push_back(
+      Result{"method call, counted and timed", BoundNs, RawNs, 200.0});
+}
+
+// A call and a loop back edge per iteration: three safepoints each.
+constexpr const char *kCallLoop = "local function f(x) return x + 1 end\n"
+                                  "local t = 0\n"
+                                  "for i = 1, 2000000 do t = f(t) end";
+
+void ProfilerOff() {
+  constexpr std::size_t kIterations = 2000000;
+  luna::State Profiled;
+  (void)Profiled.StartProfiler();
+  (void)Profiled.Execute(kCallLoop);
+  (void)Profiled.StopProfiler();
+  const double BoundNs = Measure(
+      kIterations, [&Profiled]() { (void)Profiled.Execute(kCallLoop); });
+  luna::State Plain;
+  const double RawNs =
+      Measure(kIterations, [&Plain]() { (void)Plain.Execute(kCallLoop); });
+  Results.push_back(Result{"Luau call loop, profiler used then stopped",
+                           BoundNs, RawNs, 3.0});
+}
+
+void ProfilerOn() {
+  constexpr std::size_t kIterations = 2000000;
+  luna::State Profiled;
+  (void)Profiled.StartProfiler();
+  const double BoundNs = Measure(
+      kIterations, [&Profiled]() { (void)Profiled.Execute(kCallLoop); });
+  (void)Profiled.StopProfiler();
+  luna::State Plain;
+  const double RawNs =
+      Measure(kIterations, [&Plain]() { (void)Plain.Execute(kCallLoop); });
+  Results.push_back(
+      Result{"Luau call loop, profiler sampling", BoundNs, RawNs, 30.0});
+}
+
+void DebuggerIdle() {
+  constexpr std::size_t kIterations = 2000000;
+  luna::State Debugged;
+  luna::Debugger Debug = Debugged.Debug();
+  Debug.SetBreakpoint("elsewhere", 1);
+  const double BoundNs = Measure(kIterations, [&Debugged]() {
+    (void)Debugged.Execute(kCallLoop, "bench");
+  });
+  luna::State Plain;
+  const double RawNs = Measure(
+      kIterations, [&Plain]() { (void)Plain.Execute(kCallLoop, "bench"); });
+  Results.push_back(Result{"Luau call loop, debugger attached, no break",
+                           BoundNs, RawNs, 3.0});
+}
+
+// require of a module already loaded, against the cache lookup a script would
+// write by hand: hot reloading keeps require as cheap as it was.
+void RequireLoaded() {
+  constexpr std::size_t kIterations = 500000;
+  luna::State State;
+  (void)State.SetModuleLoader(
+      [](std::string_view) -> std::optional<std::string> {
+        return std::string("return {}");
+      });
+  const double BoundNs = Measure(kIterations, [&State]() {
+    (void)State.Execute("local m for i = 1, 500000 do m = require('m') end");
+  });
+  luna::State Plain;
+  const double RawNs = Measure(kIterations, [&Plain]() {
+    (void)Plain.Execute(
+        "local cache = {m = {}}\n"
+        "local function req(name)\n"
+        "  if type(name) ~= 'string' then error('bad name') end\n"
+        "  local found = cache[name]\n"
+        "  if found ~= nil then return found end\n"
+        "end\n"
+        "local m for i = 1, 500000 do m = req('m') end");
+  });
+  Results.push_back(
+      Result{"require of a loaded module", BoundNs, RawNs, 60.0});
+}
+
+// A script awaits a promise, the host resolves it, and the next tick resumes
+// the script with the value.
+void PromiseRoundTrip() {
+  constexpr int kIterations = 50000;
+  luna::State State;
+  luna::Promise<double> Current;
+  State.Bindings().Register("later", [&Current] {
+    Current = luna::Promise<double>();
+    return Current;
+  });
+  const luna::Chunk Loaded = State.Load("local v = later()");
+  const auto Start = Clock::now();
+  for (int Index = 0; Index < kIterations; ++Index) {
+    (void)Loaded.Call();
+    Current.Resolve(1.0);
+    State.Tick(0.0);
+  }
+  const auto Stop = Clock::now();
+  const double Total =
+      std::chrono::duration<double, std::nano>(Stop - Start).count();
+  Results.push_back(Result{"promise await, resolve and resume",
+                           Total / kIterations, 0.0, 20000.0});
+}
+
+// Generating definitions for the registration workload's API.
+void DefinitionsBuild() {
+  luna::State State;
+  luna::BindingRegistry Registry = State.Bindings();
+  for (int Scope = 0; Scope < 20; ++Scope) {
+    luna::NamespaceBuilder Builder =
+        Registry.RegisterNamespace("Bench.Scope" + std::to_string(Scope));
+    for (int Member = 0; Member < 12; ++Member)
+      Builder.RegisterFunction("Fn" + std::to_string(Member),
+                               [](double Value) { return Value + 1.0; });
+    Builder.Commit();
+  }
+  luna::ClassBuilder<Node> Nodes = Registry.RegisterClass<Node>(
+      "Bench.Node", luna::StableTypeKey("bench.Node"));
+  for (int Index = 0; Index < 100; ++Index)
+    Nodes.Property("P" + std::to_string(Index),
+                   [Index](const Node &Self) { return Self.Get(Index); });
+  Nodes.Commit();
+  const auto Start = Clock::now();
+  const std::string Text = State.Definitions();
+  const auto Stop = Clock::now();
+  if (Text.empty())
+    std::printf("  definitions: nothing generated\n");
+  Results.push_back(Result{
+      "Definitions(), 240 functions + 100 properties",
+      std::chrono::duration<double, std::nano>(Stop - Start).count(), 0.0,
+      50e6});
+}
 } // namespace
 
 int main(int Argc, char **Argv) {
@@ -466,6 +645,14 @@ int main(int Argc, char **Argv) {
   IdleTick();
   SpawnFinish();
   Concurrency();
+  CallStatisticsOff();
+  CallStatisticsOn();
+  ProfilerOff();
+  ProfilerOn();
+  DebuggerIdle();
+  RequireLoaded();
+  PromiseRoundTrip();
+  DefinitionsBuild();
   const int Failed = Print();
 
   for (int Index = 1; Index + 1 < Argc; ++Index) {

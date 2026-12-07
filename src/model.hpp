@@ -19,6 +19,22 @@
 
 namespace luna {
 namespace detail {
+// What a symbol's Luau type is built from. Describing a signature runs only
+// when a snapshot is taken, so a registration pays nothing for its types.
+struct SymbolSource {
+  // A callable's signature, and how many leading parameters a script does not
+  // pass (a method's receiver).
+  DescribeThunk Describe = nullptr;
+  int Skip = 0;
+  std::vector<std::pair<DescribeThunk, int>> Overloads;
+  // A property, field or published value: its type is what Describe returns.
+  bool FromReturn = false;
+  bool ReadOnly = false;
+  std::string Value;
+  const void *Token = nullptr;
+  const void *BaseToken = nullptr;
+};
+
 struct ClassInfo {
   std::string Name;
   std::string StableKey;
@@ -68,10 +84,14 @@ public:
   TypeId AddClass(std::string Name, std::string StableKey, const void *Token);
   std::string_view Intern(std::string_view Name);
   void AddSymbol(std::string_view Qualified, SymbolKind Kind, int Arity = -1,
-                 int Required = -1);
+                 int Required = -1, SymbolSource Source = SymbolSource());
   // Mirrors a base class's members onto a derived class for reflection.
   void InheritSymbols(std::string_view BaseName, std::string_view DerivedName);
   [[nodiscard]] std::shared_ptr<const std::vector<Symbol>> Snapshot() const;
+  [[nodiscard]] std::size_t SymbolCount() const {
+    std::lock_guard<std::mutex> Guard(SymbolLock);
+    return SymbolEntries.size();
+  }
   int EnsureNamespace(std::string_view Path, std::string &Error);
   [[nodiscard]] ClassInfo *FindOrNull(std::string_view Name) noexcept;
 
@@ -99,6 +119,9 @@ public:
   [[nodiscard]] std::uint64_t Generation() const noexcept {
     return Generation_;
   }
+  // Makes those caches rebuild, for a change outside a commit (a callable's
+  // thunk swapped for a counting one).
+  void Touch() noexcept { ++Generation_; }
 
   // A commit marks the model, logs what it changes, and either seals the log or
   // rolls everything back, so a commit that fails half way publishes nothing.
@@ -160,7 +183,15 @@ private:
     SymbolKind Kind = SymbolKind::None;
     int Arity = -1;
     int Required = -1;
+    SymbolSource Source;
   };
+  [[nodiscard]] std::shared_ptr<const SymbolType>
+  BuildType(const PendingSymbol &Entry) const;
+  [[nodiscard]] std::string Resolve(std::string Text) const;
+  // The type name each class goes by in definitions, by type token. Guarded by
+  // SymbolLock, like the symbols, so a snapshot can resolve class names while
+  // another thread commits.
+  std::unordered_map<const void *, std::string> TypeNames;
   std::vector<PendingSymbol> SymbolEntries;
   // Qualified name to the entries that carry it, so adding a symbol is not a
   // scan.

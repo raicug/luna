@@ -7,11 +7,15 @@
 #include <lualib.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <map>
+#include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -59,8 +63,13 @@ void InterruptHook(lua_State *L, int Gc) {
     Stop = true;
   }
 
-  if (!Stop)
+  if (!Stop) {
+    if (R->Profiler && ProfilerDue(*R))
+      ProfilerSample(*R, L);
+    if (R->Debug && DebugPauseWanted(*R))
+      DebugInterrupt(*R, L);
     return;
+  }
 
   const std::string Reason = R->StopText();
   // A safepoint runs with the frame full, so the push below needs room made.
@@ -82,9 +91,16 @@ int GuardEntry(lua_State *L) {
 
 bool CompileInto(lua_State *Target, std::string_view Source,
                  std::string_view Name, std::string &Error) {
+  // While a debugger is attached, chunks keep the names of their locals and
+  // upvalues so it can show them; otherwise Luau's defaults stand.
+  Runtime *Owner = RuntimeFromLua(Target);
+  lua_CompileOptions Debuggable{};
+  Debuggable.optimizationLevel = 1;
+  Debuggable.debugLevel = 2;
   std::size_t BytecodeSize = 0;
   char *Bytecode =
-      luau_compile(Source.data(), Source.size(), nullptr, &BytecodeSize);
+      luau_compile(Source.data(), Source.size(),
+                   Owner && Owner->Debug ? &Debuggable : nullptr, &BytecodeSize);
   if (!Bytecode) {
     Error = "compilation failed to produce bytecode";
     return false;
@@ -96,8 +112,11 @@ bool CompileInto(lua_State *Target, std::string_view Source,
       luau_load(Target, Chunk.c_str(), Bytecode, BytecodeSize, 0);
 
   std::free(Bytecode);
-  if (Status == 0)
+  if (Status == 0) {
+    if (Owner && Owner->Debug)
+      DebugNoteChunk(*Owner, Target, Chunk.c_str() + 1);
     return true;
+  }
 
   const char *Message = lua_tostring(Target, -1);
   Error = Message ? Message : "compilation failed";
@@ -152,6 +171,22 @@ ErrorDiagnostic MakeError(lua_State *L, ErrorCategory Category) {
 } // namespace detail
 
 namespace detail {
+Runtime::~Runtime() {
+  Token->Alive.store(false, std::memory_order_release);
+  // The profiler's thread stops and the debugger lets go of the VM before it
+  // closes; a promise settled from now on posts into a closed mailbox.
+  StopTools(*this);
+  {
+    std::lock_guard<std::mutex> Guard(Mail->Lock);
+    Mail->Open = false;
+    Mail->Entries.clear();
+  }
+  World.Release();
+  if (L)
+    lua_close(L);
+  L = nullptr;
+}
+
 bool RunGuardedJob(Runtime &R, const GuardJob &Job, std::string &Failure) {
   lua_State *L = R.L;
   const int Base = lua_gettop(L);
@@ -427,12 +462,22 @@ int ResumeTask(detail::Runtime &R, std::size_t Index, int Arguments = 0) {
     lua_pushnumber(Co, R.Clock - R.Tasks[Index].Since);
     ++Pushed;
   }
+  bool RaiseInstead = false;
   if (R.Tasks[Index].Resume) {
     const std::function<int(void *)> Make = std::move(R.Tasks[Index].Resume);
     R.Tasks[Index].Resume = nullptr;
-    Pushed += Make(static_cast<void *>(Co));
+    const int Made = Make(static_cast<void *>(Co));
+    // -1 means the one value pushed is an error for the parked call to raise.
+    if (Made < 0)
+      RaiseInstead = true;
+    else
+      Pushed += Made;
   }
-  const int Status = lua_resume(Co, R.L, Pushed);
+  int Status = RaiseInstead ? lua_resumeerror(Co, R.L)
+                            : lua_resume(Co, R.L, Pushed);
+  // A debugger broke out of the interpreter to change how it steps; carry on.
+  if (Status == LUA_BREAK)
+    Status = detail::ResumeAfterBreak(R, Co);
   R.Tasks[Index].Running = false;
 
   const bool StoppedMidRun = R.Stop.load(std::memory_order_acquire);
@@ -465,19 +510,25 @@ bool PumpOnce(detail::Runtime &R, std::size_t Index, ErrorDiagnostic &Failure,
   // reference into it across the resume.
   lua_State *Co = R.Tasks[Index].Co;
   const int Status = ResumeTask(R, Index, Arguments);
-  if (Status == 0)
-    return false;
-
   if (Status == LUA_YIELD)
     return true;
 
+  if (Status == 0) {
+    if (R.Tasks[Index].Record)
+      detail::FinishRecord(R, Index, nullptr);
+    return false;
+  }
+
   Failure = detail::MakeError(Co, R.LastInterrupted ? ErrorCategory::Interrupted
                                                     : ErrorCategory::Runtime);
+  if (R.Tasks[Index].Record)
+    detail::FinishRecord(R, Index, &Failure);
   return false;
 }
 
 void ReportFailure(detail::Runtime &R, std::uint64_t Task,
                    ErrorDiagnostic Error) {
+  ++R.FailedTasks;
   if (!R.Settings.OnTaskError)
     return;
   try {
@@ -496,6 +547,10 @@ void ReleaseTask(detail::Runtime &R, std::size_t Index) {
   Entry.Resume = nullptr;
   Entry.Dead = true;
   ++R.DeadTasks;
+  if (Entry.Record)
+    detail::DropRecord(R, Index);
+  if (R.Debug)
+    detail::DebugForget(R, Entry.Co);
 }
 
 // Runs every live task that is due, in list order, and recomputes NextDue on
@@ -549,15 +604,48 @@ void CompactTasks(detail::Runtime &R) {
   R.DeadTasks = 0;
 }
 
+void DrainInbox(detail::Runtime &R);
+
+// Runs one task to its end the way Execute runs its own script: everything else
+// that comes due on the way runs too, and a wait moves the clock forward. A
+// task parked on a wake makes the result pending.
+ExecutionResult DriveToEnd(detail::Runtime &R, std::size_t Index) {
+  ErrorDiagnostic Failure;
+  for (;;) {
+    DrainInbox(R);
+    // Nothing else is due before NextDue, so the walk is skipped until then.
+    if (R.NextDue <= R.Clock)
+      PumpDue(R, std::numeric_limits<std::size_t>::max(), Index);
+
+    const bool Alive = PumpOnce(R, Index, Failure);
+    if (Failure.Category() != ErrorCategory::None) {
+      ReleaseTask(R, Index);
+      return ExecutionResult(std::move(Failure));
+    }
+    if (!Alive) {
+      ReleaseTask(R, Index);
+      return ExecutionResult();
+    }
+
+    if (R.Tasks[Index].WaitKey != nullptr) {
+      return ExecutionResult::Pending();
+    }
+    if (R.Tasks[Index].Due > R.Clock)
+      R.Clock = R.Tasks[Index].Due;
+  }
+}
+
 // Applies the wakes other threads posted, on this one.
 void DrainInbox(detail::Runtime &R) {
-  if (!R.InboxFull.exchange(false, std::memory_order_acq_rel))
+  detail::Mailbox &Mail = *R.Mail;
+  if (!Mail.Full.load(std::memory_order_acquire) ||
+      !Mail.Full.exchange(false, std::memory_order_acq_rel))
     return;
 
   std::vector<std::pair<const void *, std::function<int(void *)>>> Taken;
   {
-    std::lock_guard<std::mutex> Guard(R.InboxLock);
-    Taken.swap(R.Inbox);
+    std::lock_guard<std::mutex> Guard(Mail.Lock);
+    Taken.swap(Mail.Entries);
   }
   for (auto &Entry : Taken)
     R.Owner->Wake(Entry.first, std::move(Entry.second));
@@ -656,29 +744,7 @@ ExecutionResult State::Execute(std::string_view Source, std::string_view Name) {
   Entry.Id = R.NextId++;
   Entry.Due = R.Clock;
   const std::size_t Index = detail::AddTask(R, std::move(Entry));
-  ErrorDiagnostic Failure;
-  for (;;) {
-    DrainInbox(R);
-    // Nothing else is due before NextDue, so the walk is skipped until then.
-    if (R.NextDue <= R.Clock)
-      PumpDue(R, std::numeric_limits<std::size_t>::max(), Index);
-
-    const bool Alive = PumpOnce(R, Index, Failure);
-    if (Failure.Category() != ErrorCategory::None) {
-      ReleaseTask(R, Index);
-      return ExecutionResult(std::move(Failure));
-    }
-    if (!Alive) {
-      ReleaseTask(R, Index);
-      return ExecutionResult();
-    }
-
-    if (R.Tasks[Index].WaitKey != nullptr) {
-      return ExecutionResult::Pending();
-    }
-    if (R.Tasks[Index].Due > R.Clock)
-      R.Clock = R.Tasks[Index].Due;
-  }
+  return DriveToEnd(R, Index);
 }
 
 namespace detail {
@@ -848,9 +914,10 @@ namespace {
 // require itself is Luau, so a module body runs as an ordinary call in the
 // requiring task and may wait. The host side only finds and compiles source.
 constexpr const char *kRequireSource = R"(
-local load, pause, pcall, error, type, typeof, pack, running = ...
-local cache, loading = {}, {}
-return function(name)
+local load, pause, pcall, error, type, typeof, pack, running, next, rawget,
+  rawset, getmetatable, setmetatable, isfrozen, freeze, cache = ...
+local loading = {}
+local function require(name)
   if type(name) ~= "string" then
     error("require expects a module name, got " .. typeof(name), 2)
   end
@@ -883,6 +950,49 @@ return function(name)
   cache[name] = result[2]
   return result[2]
 end
+
+-- Runs a loaded module's body again. With patch, a module that returned a
+-- table keeps that table: its fields become the new body's, so whoever holds
+-- the table sees the new functions. Anything else is replaced in the cache.
+local function reload(name, patch)
+  if cache[name] == nil then
+    error("module '" .. name .. "' is not loaded", 0)
+  end
+  if loading[name] ~= nil then
+    error("module '" .. name .. "' is still loading", 0)
+  end
+  local body = load(name)
+  loading[name] = running()
+  local result = pack(pcall(body))
+  loading[name] = nil
+  if not result[1] then
+    error(result[2], 0)
+  end
+  if result.n ~= 2 or result[2] == nil then
+    error("module '" .. name .. "' must return exactly one value", 0)
+  end
+  local old, new = cache[name], result[2]
+  if patch and type(old) == "table" and type(new) == "table" and old ~= new
+    and not isfrozen(old) then
+    for key in next, old do
+      if rawget(new, key) == nil then
+        rawset(old, key, nil)
+      end
+    end
+    for key, value in next, new do
+      rawset(old, key, value)
+    end
+    pcall(setmetatable, old, getmetatable(new))
+    if isfrozen(new) then
+      freeze(old)
+    end
+  else
+    cache[name] = new
+  end
+  return true
+end
+
+return require, reload
 )";
 
 // load(name): the module's compiled body, or an error naming why there is none.
@@ -933,27 +1043,39 @@ bool IsSafeModulePath(std::string_view Name) {
 } // namespace
 } // namespace detail
 
+namespace detail {
+// The file require(Name) reads under Root, or nothing: Root/<Name>.luau,
+// Root/<Name>.lua, then Root/<Name>/init.luau.
+std::optional<std::filesystem::path>
+ResolveModuleFile(const std::filesystem::path &Root, std::string_view Name) {
+  while (Name.substr(0, 2) == "./")
+    Name.remove_prefix(2);
+  if (!IsSafeModulePath(Name))
+    return std::nullopt;
+  const std::filesystem::path Base = Root / std::filesystem::path(Name);
+  for (const std::filesystem::path &Candidate :
+       {std::filesystem::path(Base).concat(".luau"),
+        std::filesystem::path(Base).concat(".lua"), Base / "init.luau"}) {
+    std::error_code Ignored;
+    if (std::filesystem::is_regular_file(Candidate, Ignored))
+      return Candidate;
+  }
+  return std::nullopt;
+}
+} // namespace detail
+
 ModuleLoader DirectoryLoader(std::filesystem::path Root) {
   return [Root = std::move(Root)](
              std::string_view Name) -> std::optional<std::string> {
-    while (Name.substr(0, 2) == "./")
-      Name.remove_prefix(2);
-    if (!detail::IsSafeModulePath(Name))
+    const std::optional<std::filesystem::path> Found =
+        detail::ResolveModuleFile(Root, Name);
+    if (!Found)
       return std::nullopt;
-    const std::filesystem::path Base = Root / std::filesystem::path(Name);
-    for (const std::filesystem::path &Candidate :
-         {std::filesystem::path(Base).concat(".luau"),
-          std::filesystem::path(Base).concat(".lua"), Base / "init.luau"}) {
-      std::error_code Ignored;
-      if (!std::filesystem::is_regular_file(Candidate, Ignored))
-        continue;
-      std::ifstream File(Candidate, std::ios::binary);
-      if (!File)
-        continue;
-      return std::string(std::istreambuf_iterator<char>(File),
-                         std::istreambuf_iterator<char>());
-    }
-    return std::nullopt;
+    std::ifstream File(*Found, std::ios::binary);
+    if (!File)
+      return std::nullopt;
+    return std::string(std::istreambuf_iterator<char>(File),
+                       std::istreambuf_iterator<char>());
   };
 }
 
@@ -990,12 +1112,25 @@ RegistrationResult State::SetModuleLoader(ModuleLoader Loader) {
         lua_getfield(L, LUA_GLOBALSINDEX, "coroutine");
         lua_getfield(L, -1, "running");
         lua_remove(L, -2);
-        lua_call(L, 8, 1);
+        for (const char *Name : {"next", "rawget", "rawset", "getmetatable",
+                                 "setmetatable"})
+          lua_getglobal(L, Name);
+        lua_getfield(L, LUA_GLOBALSINDEX, "table");
+        lua_getfield(L, -1, "isfrozen");
+        lua_getfield(L, -2, "freeze");
+        lua_remove(L, -3);
+        lua_createtable(L, 0, 8);
+        lua_pushvalue(L, -1);
+        const int Cache = luna::detail::PinTop(L);
+        lua_call(L, 16, 2);
+        const int Reload = luna::detail::PinTop(L);
         // Written raw and around a sandbox, like any other registration.
         const bool Locked = lua_getreadonly(L, LUA_GLOBALSINDEX) != 0;
         lua_setreadonly(L, LUA_GLOBALSINDEX, 0);
         lua_setfield(L, LUA_GLOBALSINDEX, "require");
         lua_setreadonly(L, LUA_GLOBALSINDEX, Locked ? 1 : 0);
+        R.ModuleCacheRef = Cache;
+        R.ReloadRef = Reload;
       },
       Fault);
   if (!Ran || !Error.empty())
@@ -1061,6 +1196,11 @@ Chunk State::Load(std::string_view Source, std::string_view Name) {
 }
 
 std::uint64_t State::Spawn(std::string_view Source, std::string_view Name) {
+  return SpawnWith(Source, Name, nullptr);
+}
+
+std::uint64_t State::SpawnWith(std::string_view Source, std::string_view Name,
+                               const std::shared_ptr<detail::TaskRecord> &Record) {
   if (!IsReady())
     return 0;
 
@@ -1087,8 +1227,12 @@ std::uint64_t State::Spawn(std::string_view Source, std::string_view Name) {
   }
   if (!Compiled) {
     luna::detail::Unpin(R.L, ThreadRef);
-    ReportFailure(R, 0,
-                  detail::Diagnose(ErrorCategory::Compile, std::move(Error)));
+    ErrorDiagnostic Failed =
+        detail::Diagnose(ErrorCategory::Compile, std::move(Error));
+    if (Record)
+      detail::TaskRecord::Settle(Record, TaskStatus::Failed, Failed,
+                                 ValuePack());
+    ReportFailure(R, 0, std::move(Failed));
     return 0;
   }
 
@@ -1097,6 +1241,10 @@ std::uint64_t State::Spawn(std::string_view Source, std::string_view Name) {
   Entry.ThreadRef = ThreadRef;
   Entry.Id = R.NextId++;
   Entry.Due = R.Clock;
+  if (Record) {
+    Record->Id = Entry.Id;
+    Entry.Record = Record;
+  }
   const std::uint64_t Id = Entry.Id;
   const std::size_t Index = detail::AddTask(R, std::move(Entry));
   ErrorDiagnostic Failure;
@@ -1153,7 +1301,7 @@ std::size_t State::TaskSlots() const noexcept {
   return Core ? Core->Tasks.size() : 0;
 }
 
-namespace {
+namespace detail {
 // Luau documents setting the interrupt callback from another thread as the way
 // to stop a running chunk, and the VM reads it with a plain load, so the store
 // is a deliberate race on one aligned pointer. It is kept out of ThreadSanitizer
@@ -1164,7 +1312,22 @@ __attribute__((no_sanitize("thread")))
 void ArmInterrupt(lua_State *L) {
   lua_callbacks(L)->interrupt = &detail::InterruptHook;
 }
-} // namespace
+
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((no_sanitize("thread")))
+#endif
+void DisarmInterruptIfIdle(Runtime &R) {
+  if (!R.L || R.Settings.InstructionBudget != 0 || R.Profiler ||
+      (R.Debug && DebugPauseWanted(R)))
+    return;
+  lua_callbacks(R.L)->interrupt = nullptr;
+  // A RequestInterrupt from another thread may have armed the hook just
+  // before; its stop flag is set first, so it is seen here and the hook put
+  // back.
+  if (R.Stop.load(std::memory_order_acquire))
+    ArmInterrupt(R.L);
+}
+} // namespace detail
 
 void State::RequestInterrupt(std::string Reason) {
   if (!Core)
@@ -1172,7 +1335,7 @@ void State::RequestInterrupt(std::string Reason) {
   Core->RequestStop(std::move(Reason));
   // Takes effect at the next safepoint.
   if (Core->L)
-    ArmInterrupt(Core->L);
+    detail::ArmInterrupt(Core->L);
 }
 
 void State::ClearInterrupt() noexcept {
@@ -1200,12 +1363,22 @@ void State::Wake(const void *Key) {
 void State::PostWake(const void *Key, std::function<int(void *)> Values) {
   if (!Core || !Key)
     return;
-  {
-    std::lock_guard<std::mutex> Guard(Core->InboxLock);
-    Core->Inbox.emplace_back(Key, std::move(Values));
-  }
-  Core->InboxFull.store(true, std::memory_order_release);
+  detail::PostToMailbox(*Core->Mail, Key, std::move(Values));
 }
+
+namespace detail {
+void PostToMailbox(Mailbox &Mail, const void *Key,
+                   std::function<int(void *)> Values) {
+  {
+    std::lock_guard<std::mutex> Guard(Mail.Lock);
+    if (!Mail.Open)
+      return;
+    Mail.Entries.emplace_back(Key, std::move(Values));
+    Mail.Full.store(true, std::memory_order_release);
+  }
+  Mail.Posted.notify_all();
+}
+} // namespace detail
 
 void State::Wake(const void *Key, std::function<int(void *)> Values) {
   if (!Core || !Key)
@@ -1286,6 +1459,12 @@ ExecutionResult Chunk::Call() const {
 }
 
 ExecutionResult Chunk::Call(const ValuePack &Arguments) const {
+  return Run(Arguments, nullptr);
+}
+
+ExecutionResult
+Chunk::Run(const ValuePack &Arguments,
+           const std::shared_ptr<detail::TaskRecord> &Record) const {
   if (!Data)
     return ExecutionResult(
         ErrorDiagnostic(ErrorCategory::Runtime, "the chunk is not loaded"));
@@ -1329,6 +1508,10 @@ ExecutionResult Chunk::Call(const ValuePack &Arguments) const {
   Entry.ThreadRef = ThreadRef;
   Entry.Id = R.NextId++;
   Entry.Due = R.Clock;
+  if (Record) {
+    Record->Id = Entry.Id;
+    Entry.Record = Record;
+  }
   const std::size_t Index = detail::AddTask(R, std::move(Entry));
 
   // The same path Execute and Spawn use. A chunk that yields stays in the task
@@ -1342,5 +1525,366 @@ ExecutionResult Chunk::Call(const ValuePack &Arguments) const {
   if (!Alive)
     ReleaseTask(R, Index);
   return ExecutionResult();
+}
+
+namespace detail {
+void TaskRecord::Settle(const std::shared_ptr<TaskRecord> &Record,
+                        TaskStatus Status, ErrorDiagnostic Error,
+                        ValuePack Results) {
+  if (!Record || Record->Status.load(std::memory_order_acquire) !=
+                     TaskStatus::Running)
+    return;
+  Record->Error = std::move(Error);
+  Record->Results = std::move(Results);
+  Record->Status.store(Status, std::memory_order_release);
+  std::vector<std::function<void(const TaskHandle &)>> Waiting;
+  Waiting.swap(Record->Callbacks);
+  const TaskHandle Handle(Record);
+  for (auto &Callback : Waiting) {
+    try {
+      Callback(Handle);
+    } catch (...) {
+    }
+  }
+}
+
+void FinishRecord(Runtime &R, std::size_t Index,
+                  const ErrorDiagnostic *Failure) {
+  // Taken off the task first: a callback may start tasks and grow the list.
+  std::shared_ptr<TaskRecord> Record = std::move(R.Tasks[Index].Record);
+  R.Tasks[Index].Record = nullptr;
+  if (Failure) {
+    TaskRecord::Settle(Record, TaskStatus::Failed, *Failure, ValuePack());
+    return;
+  }
+  lua_State *Co = R.Tasks[Index].Co;
+  ValuePack Results;
+  const int Count = lua_gettop(Co);
+  try {
+    const ArgumentPack Returned(static_cast<void *>(Co), 1, Count);
+    for (std::size_t Slot = 0; Slot < Returned.Size(); ++Slot)
+      Results.Append(Returned.At(Slot));
+  } catch (const std::exception &Thrown) {
+    TaskRecord::Settle(
+        Record, TaskStatus::Failed,
+        ErrorDiagnostic(ErrorCategory::Runtime,
+                        std::string("the task's results: ") + Thrown.what()),
+        ValuePack());
+    return;
+  }
+  TaskRecord::Settle(Record, TaskStatus::Succeeded, ErrorDiagnostic(),
+                     std::move(Results));
+}
+
+void DropRecord(Runtime &R, std::size_t Index) {
+  std::shared_ptr<TaskRecord> Record = std::move(R.Tasks[Index].Record);
+  R.Tasks[Index].Record = nullptr;
+  TaskRecord::Settle(Record, TaskStatus::Cancelled,
+                     ErrorDiagnostic(ErrorCategory::Runtime,
+                                     "the task ended without finishing"),
+                     ValuePack());
+}
+
+namespace {
+std::shared_ptr<TaskRecord> NewRecord(Runtime &R) {
+  auto Record = std::make_shared<TaskRecord>();
+  Record->Owner = &R;
+  Record->Life = R.Token;
+  return Record;
+}
+
+std::optional<std::size_t> FindTask(const Runtime &R, std::uint64_t Handle) {
+  const auto Found =
+      std::lower_bound(R.Tasks.begin(), R.Tasks.end(), Handle,
+                       [](const Task &Entry, std::uint64_t Id) {
+                         return Entry.Id < Id;
+                       });
+  if (Found == R.Tasks.end() || Found->Id != Handle || Found->Dead)
+    return std::nullopt;
+  return static_cast<std::size_t>(Found - R.Tasks.begin());
+}
+
+ExecutionResult ResultOf(const TaskRecord &Record) {
+  switch (Record.Status.load(std::memory_order_acquire)) {
+  case TaskStatus::Succeeded:
+    return ExecutionResult();
+  case TaskStatus::Running:
+    return ExecutionResult::Pending();
+  default:
+    return ExecutionResult(Record.Error);
+  }
+}
+} // namespace
+} // namespace detail
+
+std::uint64_t TaskHandle::Id() const noexcept {
+  return Record ? Record->Id : 0;
+}
+
+TaskStatus TaskHandle::Status() const noexcept {
+  return Record ? Record->Status.load(std::memory_order_acquire)
+                : TaskStatus::Cancelled;
+}
+
+const ErrorDiagnostic *TaskHandle::Error() const noexcept {
+  const TaskStatus Now = Status();
+  if (!Record || Now == TaskStatus::Running || Now == TaskStatus::Succeeded)
+    return nullptr;
+  return &Record->Error;
+}
+
+const ValuePack &TaskHandle::Results() const noexcept {
+  static const ValuePack Empty;
+  if (!Record || Status() != TaskStatus::Succeeded)
+    return Empty;
+  return Record->Results;
+}
+
+void TaskHandle::OnDone(std::function<void(const TaskHandle &)> Callback) const {
+  if (!Record || !Callback)
+    return;
+  if (IsDone()) {
+    try {
+      Callback(*this);
+    } catch (...) {
+    }
+    return;
+  }
+  Record->Callbacks.push_back(std::move(Callback));
+}
+
+bool TaskHandle::Cancel() const {
+  if (!Record || IsDone() || !Record->Life ||
+      !Record->Life->Alive.load(std::memory_order_acquire) || !Record->Owner ||
+      !Record->Owner->Owner)
+    return false;
+  return Record->Owner->Owner->Cancel(Record->Id);
+}
+
+TaskHandle State::SpawnTask(std::string_view Source, std::string_view Name) {
+  if (!IsReady())
+    return TaskHandle();
+  std::shared_ptr<detail::TaskRecord> Record = detail::NewRecord(*Core);
+  if (SpawnWith(Source, Name, Record) == 0)
+    detail::TaskRecord::Settle(
+        Record, TaskStatus::Failed,
+        ErrorDiagnostic(ErrorCategory::Runtime, "the task could not be made"),
+        ValuePack());
+  return TaskHandle(std::move(Record));
+}
+
+TaskHandle State::Track(std::uint64_t Handle) {
+  if (!IsReady())
+    return TaskHandle();
+  detail::Runtime &R = *Core;
+  const std::optional<std::size_t> Index = detail::FindTask(R, Handle);
+  if (!Index)
+    return TaskHandle();
+  detail::Task &Entry = R.Tasks[*Index];
+  if (!Entry.Record) {
+    Entry.Record = detail::NewRecord(R);
+    Entry.Record->Id = Entry.Id;
+  }
+  return TaskHandle(Entry.Record);
+}
+
+ExecutionResult State::Await(const TaskHandle &Task,
+                             std::chrono::milliseconds Timeout) {
+  if (!IsReady())
+    return ExecutionResult(
+        ErrorDiagnostic(ErrorCategory::Runtime, "the state is not ready"));
+  if (!Task.Record)
+    return ExecutionResult(
+        ErrorDiagnostic(ErrorCategory::Runtime, "the task handle is empty"));
+  detail::Runtime &R = *Core;
+  if (Task.Record->Owner != &R)
+    return ExecutionResult(ErrorDiagnostic(
+        ErrorCategory::Runtime, "the task belongs to another state"));
+
+  const auto Deadline = std::chrono::steady_clock::now() + Timeout;
+  CompactTasks(R);
+  PumpScope Scope(R);
+  for (;;) {
+    if (Task.IsDone())
+      return detail::ResultOf(*Task.Record);
+    if (R.Stop.load(std::memory_order_acquire))
+      return ExecutionResult(
+          ErrorDiagnostic(ErrorCategory::Interrupted, R.StopText()));
+    DrainInbox(R);
+    const std::optional<std::size_t> Index =
+        detail::FindTask(R, Task.Record->Id);
+    if (!Index)
+      return detail::ResultOf(*Task.Record);
+    const detail::Task &Entry = R.Tasks[*Index];
+    if (Entry.Running)
+      return ExecutionResult(ErrorDiagnostic(
+          ErrorCategory::Runtime, "a task cannot await itself"));
+    if (Entry.WaitKey != nullptr) {
+      // Parked until something wakes it: only another thread can, now.
+      detail::Mailbox &Mail = *R.Mail;
+      std::unique_lock<std::mutex> Guard(Mail.Lock);
+      if (!Mail.Posted.wait_until(Guard, Deadline, [&Mail] {
+            return Mail.Full.load(std::memory_order_acquire);
+          }))
+        return ExecutionResult::Pending();
+      continue;
+    }
+    if (Entry.Due > R.Clock)
+      R.Clock = Entry.Due;
+    detail::NoteDue(R, Entry.Due);
+    PumpDue(R, std::numeric_limits<std::size_t>::max(),
+            std::numeric_limits<std::size_t>::max());
+  }
+}
+
+TaskHandle Chunk::Start(const ValuePack &Arguments) const {
+  if (!Data || !Data->R || !Data->Life ||
+      !Data->Life->Alive.load(std::memory_order_acquire))
+    return TaskHandle();
+  std::shared_ptr<detail::TaskRecord> Record = detail::NewRecord(*Data->R);
+  const ExecutionResult Ran = Run(Arguments, Record);
+  if (!Ran.IsSuccess())
+    detail::TaskRecord::Settle(Record, TaskStatus::Failed, *Ran.Diagnostic(),
+                               ValuePack());
+  return TaskHandle(std::move(Record));
+}
+
+ExecutionResult State::ReloadModule(std::string_view Name, ReloadMode Mode) {
+  if (!IsReady())
+    return ExecutionResult(
+        ErrorDiagnostic(ErrorCategory::Runtime, "the state is not ready"));
+  detail::Runtime &R = *Core;
+  if (!R.RequireInstalled || R.ReloadRef == LUA_NOREF)
+    return ExecutionResult(ErrorDiagnostic(
+        ErrorCategory::Runtime,
+        "no module is loaded: SetModuleLoader installs require"));
+  if (R.Stop.load(std::memory_order_acquire))
+    return ExecutionResult(
+        ErrorDiagnostic(ErrorCategory::Interrupted, R.StopText()));
+
+  CompactTasks(R);
+  PumpScope Scope(R);
+  lua_State *Co = nullptr;
+  int ThreadRef = LUA_NOREF;
+  std::string Fault;
+  if (!detail::RunGuarded(
+          R,
+          [&] {
+            Co = lua_newthread(R.L);
+            ThreadRef = luna::detail::PinTop(R.L);
+            lua_rawgeti(Co, LUA_REGISTRYINDEX, R.ReloadRef);
+            lua_pushlstring(Co, Name.data(), Name.size());
+            lua_pushboolean(Co, Mode == ReloadMode::Patch ? 1 : 0);
+          },
+          Fault)) {
+    if (ThreadRef != LUA_NOREF)
+      luna::detail::Unpin(R.L, ThreadRef);
+    return ExecutionResult(ErrorDiagnostic(ErrorCategory::Runtime, Fault));
+  }
+
+  detail::Task Entry;
+  Entry.Co = Co;
+  Entry.ThreadRef = ThreadRef;
+  Entry.Id = R.NextId++;
+  Entry.Due = R.Clock;
+  Entry.StartArgs = 2;
+  const std::size_t Index = detail::AddTask(R, std::move(Entry));
+  return DriveToEnd(R, Index);
+}
+
+bool State::UnloadModule(std::string_view Name) {
+  if (!IsReady() || Core->ModuleCacheRef == LUA_NOREF)
+    return false;
+  detail::Runtime &R = *Core;
+  bool Was = false;
+  std::string Fault;
+  (void)detail::RunGuarded(
+      R,
+      [&] {
+        lua_rawgeti(R.L, LUA_REGISTRYINDEX, R.ModuleCacheRef);
+        lua_pushlstring(R.L, Name.data(), Name.size());
+        lua_rawget(R.L, -2);
+        Was = !lua_isnil(R.L, -1);
+        lua_pop(R.L, 1);
+        lua_pushlstring(R.L, Name.data(), Name.size());
+        lua_pushnil(R.L);
+        lua_rawset(R.L, -3);
+        lua_pop(R.L, 1);
+      },
+      Fault);
+  return Was;
+}
+
+std::vector<std::string> State::LoadedModules() const {
+  std::vector<std::string> Names;
+  if (!Core || !Core->L || Core->ModuleCacheRef == LUA_NOREF)
+    return Names;
+  lua_State *L = Core->L;
+  const int Base = lua_gettop(L);
+  if (!lua_checkstack(L, 4))
+    return Names;
+  lua_rawgeti(L, LUA_REGISTRYINDEX, Core->ModuleCacheRef);
+  lua_pushnil(L);
+  while (lua_next(L, -2) != 0) {
+    if (lua_type(L, -2) == LUA_TSTRING) {
+      std::size_t Length = 0;
+      const char *Text = lua_tolstring(L, -2, &Length);
+      Names.emplace_back(Text, Length);
+    }
+    lua_pop(L, 1);
+  }
+  lua_settop(L, Base);
+  std::sort(Names.begin(), Names.end());
+  return Names;
+}
+
+namespace detail {
+struct WatchState {
+  std::filesystem::path Root;
+  std::mutex Lock;
+  struct Seen {
+    std::filesystem::path File;
+    std::filesystem::file_time_type Written;
+  };
+  std::map<std::string, Seen, std::less<>> Files;
+};
+} // namespace detail
+
+ModuleWatcher::ModuleWatcher(std::filesystem::path Root)
+    : Data(std::make_shared<detail::WatchState>()) {
+  Data->Root = std::move(Root);
+}
+
+ModuleLoader ModuleWatcher::Loader() const {
+  return [Data = Data](std::string_view Name) -> std::optional<std::string> {
+    const std::optional<std::filesystem::path> File =
+        detail::ResolveModuleFile(Data->Root, Name);
+    if (!File)
+      return std::nullopt;
+    std::ifstream Stream(*File, std::ios::binary);
+    if (!Stream)
+      return std::nullopt;
+    std::error_code Ignored;
+    const auto Written = std::filesystem::last_write_time(*File, Ignored);
+    {
+      std::lock_guard<std::mutex> Guard(Data->Lock);
+      Data->Files[std::string(Name)] = detail::WatchState::Seen{*File, Written};
+    }
+    return std::string(std::istreambuf_iterator<char>(Stream),
+                       std::istreambuf_iterator<char>());
+  };
+}
+
+std::vector<std::string> ModuleWatcher::Changed() const {
+  std::vector<std::string> Names;
+  std::lock_guard<std::mutex> Guard(Data->Lock);
+  for (const auto &Entry : Data->Files) {
+    std::error_code Missing;
+    const auto Now =
+        std::filesystem::last_write_time(Entry.second.File, Missing);
+    if (!Missing && Now != Entry.second.Written)
+      Names.push_back(Entry.first);
+  }
+  return Names;
 }
 } // namespace luna

@@ -195,14 +195,35 @@ enum class SymbolKind : std::uint8_t {
   OverloadSet,
 };
 
+// What luna knows of a symbol's Luau type. Every string is Luau type syntax,
+// with a class written as its type name.
+struct SymbolType {
+  // A callable's parameters, the receiver of a method left out. One that may be
+  // omitted ends in '?'.
+  std::vector<std::string> Parameters;
+  bool Variadic = false;
+  // What a callable returns: "()" for nothing, a type, "(number, string)" for
+  // several values, or "...any" for a ValuePack.
+  std::string Returns;
+  // The type of a property, field, constant or enumerator.
+  std::string Value;
+  bool ReadOnly = false;
+  // A method: called with ':', its receiver not among Parameters.
+  bool Method = false;
+  std::vector<SymbolType> Overloads;
+  std::string Base;
+  std::string TypeName;
+};
+
 class Symbol {
 public:
   Symbol() = default;
   // Required is how many arguments cannot be omitted; Arity is -1 when unknown.
   Symbol(std::string Name, std::string Qualified, SymbolKind Kind,
-         int Arity = -1, int Required = -1)
+         int Arity = -1, int Required = -1,
+         std::shared_ptr<const SymbolType> Type = nullptr)
       : Name_(std::move(Name)), Qualified_(std::move(Qualified)), Kind_(Kind),
-        Arity_(Arity), Required_(Required) {}
+        Arity_(Arity), Required_(Required), Type_(std::move(Type)) {}
 
   [[nodiscard]] const std::string &Name() const noexcept { return Name_; }
   [[nodiscard]] const std::string &QualifiedName() const noexcept {
@@ -211,6 +232,8 @@ public:
   [[nodiscard]] SymbolKind Kind() const noexcept { return Kind_; }
   [[nodiscard]] int Arity() const noexcept { return Arity_; }
   [[nodiscard]] int Required() const noexcept { return Required_; }
+  // The symbol's Luau type, or null when luna does not know it.
+  [[nodiscard]] const SymbolType *Type() const noexcept { return Type_.get(); }
 
 private:
   std::string Name_;
@@ -218,6 +241,7 @@ private:
   SymbolKind Kind_ = SymbolKind::None;
   int Arity_ = -1;
   int Required_ = -1;
+  std::shared_ptr<const SymbolType> Type_;
 };
 
 class SymbolRange {

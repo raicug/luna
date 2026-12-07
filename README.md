@@ -39,7 +39,17 @@ scripts against them. Scripts can wait without blocking a thread.
   runaway chunk, including one inside a loop that never yields, at its next
   safepoint (a loop iteration or a call). No budget is needed.
 - **Reflection.** `State::Symbols()` and `State::Reflection()` expose what was
-  registered, for autocomplete palettes and tooling.
+  registered, with Luau types, for autocomplete palettes and tooling.
+- **Native async.** A bound function returns a `luna::Promise<T>`, settled from
+  any thread, and the calling script waits for it without parking a thread.
+  `TaskHandle` and `State::Await` let the host wait for a script task's result.
+- **Hot reloading.** `State::ReloadModule` runs a module again and patches the
+  table scripts already hold; `luna::ModuleWatcher` reports changed files.
+- **Statistics and profiling.** Memory, collector and task counts, per-binding
+  call counts and time, and a sampling profiler with flame-graph output.
+- **A debugger.** Breakpoints by chunk and line, stepping, frames, locals,
+  upvalues and evaluation in a paused frame, built on Luau's own hooks.
+  These last three are off until asked for and cost nothing until then.
 
 An interactive ImGui demo is included as a separate target that consumes the
 library the same way any host does.
@@ -165,25 +175,28 @@ reach the same members, and `IsA` answers for either.
 
 ### Definitions
 
-`state.Definitions()` returns `.d.luau` text for everything registered:
+`state.Definitions()` returns `.d.luau` text for everything registered, with the
+types read from the C++ signatures:
 
 ```lua
-declare Sprite: {
-    Destroy: () -> any,
-    Visible: any,
-}
+declare extern type Widget with
+    Visible: boolean
+    function IsA(self, arg1: string): boolean
+end
 
-declare Widget: {
-    Visible: any,
+declare extern type Sprite extends Widget with
+    function Destroy(self): ()
+end
+
+declare Sprite: {
+    new: () -> Sprite,
 }
 ```
 
-A derived class lists its inherited members alongside its own. Overloaded names emit
-`(...any) -> any`. Types are `any` until a type-name trait exists, so the file
-documents shape and arity, not parameter types. A class's instance members and its
-static ones sit in the same shape. Natively installed members such as `IsA` are not
-emitted, and a name that is a Luau keyword is written `["end"]: ...` (a global with
-such a name is left out).
+A class becomes an extern type, a derived one `extends` its base, overloads become
+intersections, and enums, signals and promises get their real types. A name that is
+a Luau keyword is written `["end"]: ...` (a global with such a name is left out). See
+[Reflection and definitions](docs/reflection-and-definitions.md#definitions).
 
 ### Limits
 
@@ -337,7 +350,6 @@ validation could not foresee is rolled back rather than left half published.
 
 ## Not implemented
 
-`TypeName<T>` (so `.d.luau` can emit real types), `Freeze`, `AsyncTask`,
-`Constructor`/`Singleton` (a `Factory` covers both), `ReturnPack`,
+`Freeze`, `Constructor`/`Singleton` (a `Factory` covers both), `ReturnPack`,
 `ExecutionPolicy`, annotation macros, and structural type conversion. See
 [`docs/architecture.md`](docs/architecture.md#what-was-left-out-on-purpose) for why.

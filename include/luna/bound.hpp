@@ -39,6 +39,130 @@ template <class T, class B> std::ptrdiff_t BaseOffsetOf() {
 using InvokeThunk = int (*)(lua_State *, void *);
 using AcceptThunk = bool (*)(lua_State *, const void *);
 
+// A callable's signature as Luau types, for reflection and definitions. A
+// registered class is written as a placeholder, '\x01' and the address of its
+// type token in hex and '\x02', because its name is only known once it is
+// committed; the model resolves it when it builds a snapshot.
+struct CallShape {
+  std::vector<std::string> Parameters;
+  bool Variadic = false;
+  std::string Returns;
+};
+using DescribeThunk = void (*)(CallShape &);
+
+inline void AppendClassReference(std::string &Out, const void *Token) {
+  static constexpr char kDigits[] = "0123456789abcdef";
+  auto Bits = reinterpret_cast<std::uintptr_t>(Token);
+  char Text[sizeof(std::uintptr_t) * 2];
+  std::size_t Length = 0;
+  do {
+    Text[Length++] = kDigits[Bits & 0xF];
+    Bits >>= 4;
+  } while (Bits != 0);
+  Out += '\x01';
+  while (Length != 0)
+    Out += Text[--Length];
+  Out += '\x02';
+}
+
+// "T?", with a function type wrapped so the '?' applies to all of it.
+inline std::string OptionalOf(std::string Type) {
+  if (!Type.empty() && Type.back() == '?')
+    return Type;
+  if (Type.find("->") != std::string::npos || Type.find('|') != std::string::npos)
+    return "(" + Type + ")?";
+  return Type + "?";
+}
+
+template <class R> void AppendReturns(std::string &Out);
+
+template <class A> void AppendType(std::string &Out) {
+  using B = UnrefT<A>;
+  if constexpr (CustomCodec<B>::Enabled) {
+    if constexpr (requires { CustomCodec<B>::Describe(Out); })
+      CustomCodec<B>::Describe(Out);
+    else
+      Out += "any";
+  } else if constexpr (IsValuePackV<B>) {
+    Out += "...any";
+  } else if constexpr (IsArgumentPackV<B> || IsOwnedValueV<B> || IsValueV<B>) {
+    Out += "any";
+  } else if constexpr (IsOptional<B>::value) {
+    std::string Inner;
+    AppendType<typename B::value_type>(Inner);
+    Out += OptionalOf(std::move(Inner));
+  } else if constexpr (std::is_same_v<B, bool>) {
+    Out += "boolean";
+  } else if constexpr (IsStringLike<B>::value) {
+    Out += "string";
+  } else if constexpr (std::is_enum_v<B> || std::is_arithmetic_v<B>) {
+    Out += "number";
+  } else if constexpr (IsVector<B>::value) {
+    Out += '{';
+    AppendType<typename B::value_type>(Out);
+    Out += '}';
+  } else if constexpr (IsMap<B>::value) {
+    Out += "{[";
+    AppendType<typename B::key_type>(Out);
+    Out += "]: ";
+    AppendType<typename B::mapped_type>(Out);
+    Out += '}';
+  } else if constexpr (IsTupleLike<B>::value) {
+    Out += "{any}";
+  } else if constexpr (ClassV<A>) {
+    AppendClassReference(
+        Out, static_cast<const void *>(&TypeToken<typename ClassSubject<A>::Type>));
+  } else {
+    Out += "any";
+  }
+}
+
+template <class R> void AppendReturns(std::string &Out) {
+  using B = UnrefT<R>;
+  if constexpr (std::is_void_v<B>) {
+    Out += "()";
+  } else if constexpr (CustomCodec<B>::Enabled) {
+    if constexpr (requires { CustomCodec<B>::DescribeReturn(Out); })
+      CustomCodec<B>::DescribeReturn(Out);
+    else
+      AppendType<B>(Out);
+  } else if constexpr (IsPair<B>::value || IsTupleLike<B>::value) {
+    constexpr std::size_t Arity = std::tuple_size_v<B>;
+    if constexpr (Arity == 0) {
+      Out += "()";
+    } else {
+      Out += '(';
+      [&]<std::size_t... I>(std::index_sequence<I...>) {
+        ((Out += (I == 0 ? "" : ", "),
+          AppendType<std::tuple_element_t<I, B>>(Out)),
+         ...);
+      }(std::make_index_sequence<Arity>{});
+      Out += ')';
+    }
+  } else if constexpr ((std::is_pointer_v<B> || IsSharedPtr<B>::value) &&
+                       ClassV<B>) {
+    std::string Inner;
+    AppendType<B>(Inner);
+    Out += OptionalOf(std::move(Inner));
+  } else {
+    std::string Type;
+    AppendType<B>(Type);
+    if (Type.find("->") != std::string::npos)
+      Type = "(" + Type + ")";
+    Out += Type;
+  }
+}
+
+template <class A> void DescribeParameter(CallShape &Out) {
+  if constexpr (IsArgumentPackV<UnrefT<A>>) {
+    Out.Variadic = true;
+  } else {
+    std::string Type;
+    AppendType<A>(Type);
+    Out.Parameters.push_back(std::move(Type));
+  }
+}
+
 struct Target {
   void (*Push)(lua_State *, const void *) = nullptr;
   void *(*Context)(lua_State *, const void *) = nullptr;
@@ -49,6 +173,7 @@ struct Target {
   // Signature shape, for reflection and for generated definitions.
   int Arity = -1;
   int Required = -1;
+  DescribeThunk Describe = nullptr;
 
   // Class tokens in the signature, so Commit can refuse a callable whose class
   // is not registered instead of leaving the parameter unchecked.
@@ -79,11 +204,40 @@ struct Target {
              Name.c_str());
 }
 
+struct CallCounters;
+
 // Must stay the first member of Callable: __index dispatches through it.
 struct CallableHeader {
   InvokeThunk Thunk = nullptr;
   AcceptThunk Accept = nullptr;
+  // While call statistics are on, Thunk is a counting thunk that runs Original,
+  // the thunk the callable was built with, and adds to Counters. Off, both are
+  // null and a call goes straight to the callable.
+  InvokeThunk Original = nullptr;
+  CallCounters *Counters = nullptr;
+  // The state's list of pushed callables, so statistics can reach them.
+  CallableHeader *Prev = nullptr;
+  CallableHeader *Next = nullptr;
+  std::string Name;
+
+  CallableHeader() = default;
+  // A copy is a new callable: it starts unlisted and uncounted.
+  CallableHeader(const CallableHeader &Other)
+      : Thunk(Other.Original ? Other.Original : Other.Thunk),
+        Accept(Other.Accept), Name(Other.Name) {}
+  CallableHeader &operator=(const CallableHeader &) = delete;
+  ~CallableHeader() { Unlist(); }
+
+  void Unlist() noexcept {
+    if (!Prev)
+      return;
+    Prev->Next = Next;
+    Next->Prev = Prev;
+    Prev = Next = nullptr;
+  }
 };
+
+void ListCallable(lua_State *L, CallableHeader *Header) noexcept;
 
 template <class A> constexpr const void *TokenOf() {
   using Subject = typename ClassSubject<A>::Type;
@@ -140,7 +294,6 @@ template <class F, class R, class... A> struct Callable : CallableHeader {
   F Fn;
   const void *Tokens[Count ? Count : 1]{};
   TypeId Ids[Count ? Count : 1]{};
-  std::string Name;
 
   explicit Callable(F Stored) : Fn(std::move(Stored)) {
     Thunk = &Callable::Dispatch;
@@ -154,6 +307,11 @@ template <class F, class R, class... A> struct Callable : CallableHeader {
 
   static void CollectNeeds(std::vector<const void *> &Out) {
     (AppendNeeds<A>(Out), ...);
+  }
+
+  static void Describe(CallShape &Out) {
+    (DescribeParameter<A>(Out), ...);
+    AppendReturns<R>(Out.Returns);
   }
 
   void Resolve(lua_State *L) {
@@ -232,13 +390,17 @@ template <class C> void PushCallable(lua_State *L, const void *Raw) {
   void *Memory = lua_newuserdatadtor(L, sizeof(C), &DestroyCallable<C>);
   auto *Ctx = new (Memory) C(*static_cast<const C *>(Raw));
   Ctx->Resolve(L);
-  luna::detail::PushClosure(L, &CallableTrampoline, nullptr, 1);
+  ListCallable(L, Ctx);
+  // Named after the callable, which the closure keeps alive as its upvalue, so
+  // tracebacks and the profiler can say which binding a frame is.
+  luna::detail::PushClosure(L, &CallableTrampoline, Ctx->Name.c_str(), 1);
 }
 
 template <class C> void *PushContext(lua_State *L, const void *Raw) {
   void *Memory = lua_newuserdatadtor(L, sizeof(C), &DestroyCallable<C>);
   auto *Ctx = new (Memory) C(*static_cast<const C *>(Raw));
   Ctx->Resolve(L);
+  ListCallable(L, Ctx);
   return Ctx;
 }
 
@@ -340,6 +502,7 @@ template <class F> Target MakeCall(F &&Callable, std::string Name) {
   Built.Accept = &C::Accepts;
   Built.Arity = static_cast<int>(C::Count);
   Built.Required = static_cast<int>(C::Required);
+  Built.Describe = &C::Describe;
   return Built;
 }
 } // namespace detail
@@ -528,6 +691,13 @@ template <class R, class... A> struct CustomCodec<Delegate<R(A...)>, void> {
   static int Write(lua_State *L, const Delegate<R(A...)> &) {
     lua_pushnil(L);
     return 1;
+  }
+  static void Describe(std::string &Out) {
+    Out += '(';
+    bool First = true;
+    ((Out += First ? "" : ", ", First = false, AppendType<A>(Out)), ...);
+    Out += ") -> ";
+    AppendReturns<R>(Out);
   }
 };
 } // namespace detail
@@ -850,8 +1020,7 @@ public:
   ClassBuilder &Property(std::string_view Name, Getter &&Read) {
     detail::StagedProperty Staged;
     Staged.Name = std::string(Name);
-    Staged.Getter =
-        detail::MakeCall(std::forward<Getter>(Read), std::string(Name));
+    Staged.Getter = detail::MakeCall(std::forward<Getter>(Read), Qualify(Name));
     Staged_.Properties.push_back(std::move(Staged));
     return *this;
   }
@@ -860,10 +1029,9 @@ public:
   ClassBuilder &Property(std::string_view Name, Getter &&Read, Setter &&Write) {
     detail::StagedProperty Staged;
     Staged.Name = std::string(Name);
-    Staged.Getter =
-        detail::MakeCall(std::forward<Getter>(Read), std::string(Name));
+    Staged.Getter = detail::MakeCall(std::forward<Getter>(Read), Qualify(Name));
     Staged.Setter =
-        detail::MakeCall(std::forward<Setter>(Write), std::string(Name));
+        detail::MakeCall(std::forward<Setter>(Write), Qualify(Name));
     Staged.Writable = true;
     Staged_.Properties.push_back(std::move(Staged));
     return *this;
@@ -883,8 +1051,8 @@ public:
     };
     detail::StagedProperty Staged;
     Staged.Name = std::string(Name);
-    Staged.Getter = detail::MakeCall(std::forward<Getter>(Read), PropertyName);
-    Staged.Setter = detail::MakeCall(std::move(Notifying), PropertyName);
+    Staged.Getter = detail::MakeCall(std::forward<Getter>(Read), Qualify(Name));
+    Staged.Setter = detail::MakeCall(std::move(Notifying), Qualify(Name));
     Staged.Writable = true;
     Staged_.Properties.push_back(std::move(Staged));
     return *this;
@@ -912,10 +1080,10 @@ public:
     Staged.Name = std::string(Name);
     Staged.Getter =
         detail::MakeCall([Member](const T &Self) -> M { return Self.*Member; },
-                         std::string(Name));
+                         Qualify(Name));
     Staged.Setter = detail::MakeCall(
         [Member](T &Self, M Value) { Self.*Member = std::move(Value); },
-        std::string(Name));
+        Qualify(Name));
     Staged_.Fields.push_back(std::move(Staged));
     return *this;
   }
@@ -988,6 +1156,10 @@ public:
   }
 
 private:
+  std::string Qualify(std::string_view Name) const {
+    return Staged_.Name + "." + std::string(Name);
+  }
+
   template <class F>
   void AddCall(F &&Callable, std::string_view Name, detail::Category Kind) {
     detail::StagedCall Entry;

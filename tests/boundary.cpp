@@ -5,6 +5,9 @@
 #include <luna/bound.hpp>
 #include <luna/state.hpp>
 #include <luna/signal.hpp>
+#include <luna/stats.hpp>
+#include <luna/debug.hpp>
+#include <luna/async.hpp>
 #include <luna/luna.hpp>
 
 #include <cstdio>

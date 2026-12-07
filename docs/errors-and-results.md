@@ -7,7 +7,9 @@ Every fallible operation returns a value you can inspect. Nothing in the public 
 | Type | Returned by |
 | --- | --- |
 | `RegistrationResult` | `Register`, `RegisterFunction`, `RegisterValue`, every builder's `Commit()` and `Stage()`, `SetModuleLoader` |
-| `ExecutionResult` | `Execute`, `ExecuteFile`, `Chunk::Call` |
+| `ExecutionResult` | `Execute`, `ExecuteFile`, `Chunk::Call`, `ReloadModule`, `Await` |
+| `TaskHandle` | `SpawnTask`, `Track`, `Chunk::Start`: `Status()` and `Error()` once the task ends |
+| `Outcome<std::string>` | `PausedScript::Evaluate` |
 | `DelegateCallResult` | `Delegate::Invoke` |
 | `TaskFailure` | `StateOptions::OnTaskError` |
 | `FireReport` | `Signal::Fire` |
@@ -109,6 +111,14 @@ Everything before `registration failed` is found by validation, before any VM or
 | `wait()` where nothing can yield | `Runtime` | `Name: cannot wait here, ...` |
 | An instance whose borrow ended | `Runtime` | `the instance is no longer available` |
 | An instance of an unregistered class passed in | `Runtime` | `an instance of a class that is not registered cannot be passed to Lua` |
+| A promise rejected while the script waited | `Runtime` | The rejection, with the `chunk:line:` of the call that waited |
+| A promise already rejected when returned | `Runtime` | `Name: ` and the rejection |
+| A promise every copy of which was dropped unsettled | `Runtime` | `the promise was abandoned` |
+| A promise awaited by a second state | `Runtime` | `Name: the promise is awaited in another state` |
+| `ReloadModule` of a module not loaded | `Runtime` | `module 'x' is not loaded` |
+| `ReloadModule` before `SetModuleLoader` | `Runtime` | `no module is loaded: SetModuleLoader installs require` |
+| `Await` of a handle from another state, or an empty one | `Runtime` | `the task belongs to another state` / `the task handle is empty` |
+| A task cancelled, or dropped unfinished (`TaskHandle::Error`) | `Runtime` | `the task ended without finishing` |
 
 ## Failures nobody is waiting for
 

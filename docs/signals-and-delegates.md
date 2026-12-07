@@ -169,4 +169,4 @@ A `Signal` holds the state's runtime and a liveness token, not the `State` objec
 
 ---
 
-[← Previous: Tasks and scheduling](tasks-and-scheduling.md) · [Documentation index](README.md) · [Next: Safety and limits →](safety-and-limits.md)
+[← Previous: Hot reloading](hot-reloading.md) · [Documentation index](README.md) · [Next: Safety and limits →](safety-and-limits.md)

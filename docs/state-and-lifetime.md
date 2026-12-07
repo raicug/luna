@@ -62,6 +62,9 @@ Destroying a state closes the VM. Anything that outlives it notices rather than 
 | `Chunk` | `Call()` returns a failure ("the owning state is gone") |
 | `Delegate` | `IsBound()` is false; `Invoke` returns a failed `DelegateCallResult` |
 | `ReflectionSnapshot` | Stays fully readable. It owns its strings. |
+| `TaskHandle` | Stays readable; a task still running when the state went keeps `Running`, and `Cancel()` returns false |
+| `Promise` | `Resolve` and `Reject` still work; there is nobody to wake |
+| `Debugger` | `IsValid()` is false and every call does nothing |
 
 > **Note.** A `Delegate` releases its registry reference when its last copy is destroyed, and that must happen on the thread that owns the state. Release delegates before, or on the same thread as, the state.
 
@@ -72,6 +75,10 @@ A `State` has no internal locking. Use it from one thread at a time, normally th
 | Call | From another thread |
 | --- | --- |
 | `RequestInterrupt`, `ClearInterrupt`, `IsInterruptPending` | Safe |
+| `PostWake` | Safe: applied on the state's thread at its next `Tick` |
+| `Promise::Resolve`, `Promise::Reject` | Safe, as `PostWake` |
+| `Debugger::RequestPause` | Safe while the debugger is attached |
+| A `TaskHandle` | Readable once `IsDone()` is true |
 | `Symbols`, `Reflection`, `Definitions` | Safe against a concurrent commit: the symbol list is guarded |
 | `ReflectionSnapshot`, `SymbolRange` already taken | Safe: immutable |
 | Everything else | Not safe |

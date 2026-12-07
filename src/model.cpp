@@ -186,29 +186,140 @@ bool IsCallableKind(SymbolKind Kind) noexcept {
 } // namespace
 
 void Model::AddSymbol(std::string_view Qualified, SymbolKind Kind, int Arity,
-                      int Required) {
+                      int Required, SymbolSource Source) {
   std::lock_guard<std::mutex> Guard(SymbolLock);
+  if (Kind == SymbolKind::Class && Source.Token) {
+    const std::size_t Dot = Qualified.rfind('.');
+    TypeNames[Source.Token] =
+        !Source.Value.empty()
+            ? Source.Value
+            : std::string(Dot == std::string_view::npos
+                              ? Qualified
+                              : Qualified.substr(Dot + 1));
+  }
   const std::string Key(Qualified);
   const auto Known = SymbolIndex.find(Key);
   if (Known != SymbolIndex.end()) {
     for (const std::size_t Index : Known->second) {
       PendingSymbol &Existing = SymbolEntries[Index];
-      if (Existing.Kind == Kind)
-        return;
       // One name, several signatures: reflection reports it as an overload set.
       if (IsCallableKind(Kind) && IsCallableKind(Existing.Kind)) {
         SymbolEdits_.push_back(SymbolEdit{Index, Existing});
+        if (Existing.Kind != SymbolKind::OverloadSet &&
+            Existing.Source.Overloads.empty())
+          Existing.Source.Overloads.emplace_back(Existing.Source.Describe,
+                                                 Existing.Source.Skip);
+        Existing.Source.Overloads.emplace_back(Source.Describe, Source.Skip);
+        Existing.Source.Describe = nullptr;
         Existing.Kind = SymbolKind::OverloadSet;
         Existing.Arity = -1;
         Existing.Required = -1;
         SymbolsDirty = true;
         return;
       }
+      if (Existing.Kind == Kind)
+        return;
     }
   }
   SymbolIndex[Key].push_back(SymbolEntries.size());
-  SymbolEntries.push_back(PendingSymbol{Key, Kind, Arity, Required});
+  SymbolEntries.push_back(
+      PendingSymbol{Key, Kind, Arity, Required, std::move(Source)});
   SymbolsDirty = true;
+}
+
+std::string Model::Resolve(std::string Text) const {
+  std::size_t Start = Text.find('\x01');
+  while (Start != std::string::npos) {
+    const std::size_t End = Text.find('\x02', Start);
+    if (End == std::string::npos)
+      break;
+    std::uintptr_t Bits = 0;
+    for (std::size_t Index = Start + 1; Index < End; ++Index) {
+      const char Digit = Text[Index];
+      Bits = Bits * 16 +
+             static_cast<std::uintptr_t>(Digit <= '9' ? Digit - '0'
+                                                      : Digit - 'a' + 10);
+    }
+    const auto Found = TypeNames.find(reinterpret_cast<const void *>(Bits));
+    const std::string Name = Found == TypeNames.end() ? "any" : Found->second;
+    Text.replace(Start, End - Start + 1, Name);
+    Start = Text.find('\x01', Start + Name.size());
+  }
+  return Text;
+}
+
+namespace {
+void Describe(const Model &World, DescribeThunk Thunk, int Skip,
+              SymbolType &Out) {
+  if (!Thunk)
+    return;
+  CallShape Shape;
+  Thunk(Shape);
+  for (std::size_t Index = static_cast<std::size_t>(Skip > 0 ? Skip : 0);
+       Index < Shape.Parameters.size(); ++Index)
+    Out.Parameters.push_back(Shape.Parameters[Index]);
+  Out.Variadic = Shape.Variadic;
+  Out.Returns = std::move(Shape.Returns);
+  (void)World;
+}
+} // namespace
+
+std::shared_ptr<const SymbolType>
+Model::BuildType(const PendingSymbol &Entry) const {
+  const SymbolSource &Source = Entry.Source;
+  auto Built = std::make_shared<SymbolType>();
+  bool Known = false;
+  Built->Method = Entry.Kind == SymbolKind::Method;
+  if (Entry.Kind == SymbolKind::OverloadSet) {
+    for (const auto &Candidate : Source.Overloads) {
+      if (!Candidate.first)
+        continue;
+      SymbolType One;
+      Describe(*this, Candidate.first, Candidate.second, One);
+      for (std::string &Parameter : One.Parameters)
+        Parameter = Resolve(std::move(Parameter));
+      One.Returns = Resolve(std::move(One.Returns));
+      Built->Method = Built->Method || Candidate.second > 0;
+      Built->Overloads.push_back(std::move(One));
+      Known = true;
+    }
+  } else if (Source.FromReturn && Source.Describe) {
+    SymbolType Getter;
+    Describe(*this, Source.Describe, 0, Getter);
+    Built->Value = Resolve(std::move(Getter.Returns));
+    // A published value is never nil: a commit refuses one that is.
+    if (Entry.Kind == SymbolKind::Constant && !Built->Value.empty() &&
+        Built->Value.back() == '?') {
+      Built->Value.pop_back();
+      if (Built->Value.size() > 2 && Built->Value.front() == '(' &&
+          Built->Value.back() == ')')
+        Built->Value = Built->Value.substr(1, Built->Value.size() - 2);
+    }
+    Built->ReadOnly = Source.ReadOnly;
+    Known = true;
+  } else if (Source.Describe) {
+    Describe(*this, Source.Describe, Source.Skip, *Built);
+    for (std::string &Parameter : Built->Parameters)
+      Parameter = Resolve(std::move(Parameter));
+    Built->Returns = Resolve(std::move(Built->Returns));
+    Known = true;
+  }
+  if (!Source.Value.empty() && Entry.Kind != SymbolKind::Class) {
+    Built->Value = Resolve(Source.Value);
+    Known = true;
+  }
+  if (Entry.Kind == SymbolKind::Class && Source.Token) {
+    const auto Own = TypeNames.find(Source.Token);
+    if (Own != TypeNames.end())
+      Built->TypeName = Own->second;
+    if (Source.BaseToken) {
+      const auto Base = TypeNames.find(Source.BaseToken);
+      if (Base != TypeNames.end())
+        Built->Base = Base->second;
+    }
+    Known = true;
+  }
+  return Known ? std::shared_ptr<const SymbolType>(std::move(Built)) : nullptr;
 }
 
 void Model::InheritSymbols(std::string_view BaseName,
@@ -228,7 +339,7 @@ void Model::InheritSymbols(std::string_view BaseName,
     if (SymbolIndex.count(Inherited) != 0)
       continue;
     Copies.push_back(PendingSymbol{Inherited, Existing.Kind, Existing.Arity,
-                                   Existing.Required});
+                                   Existing.Required, Existing.Source});
   }
 
   if (Copies.empty())
@@ -253,7 +364,7 @@ std::shared_ptr<const std::vector<Symbol>> Model::Snapshot() const {
                                   ? Entry.Qualified
                                   : Entry.Qualified.substr(Dot + 1);
     Built->emplace_back(Short, Entry.Qualified, Entry.Kind, Entry.Arity,
-                        Entry.Required);
+                        Entry.Required, BuildType(Entry));
   }
 
   CachedSymbols = std::move(Built);

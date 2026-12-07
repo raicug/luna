@@ -20,6 +20,7 @@ Every script runs as a **task**: a Luau coroutine owned by the state's scheduler
 | `Tick(dt)` | Advances the clock by `dt` seconds and resumes every due task. |
 | `Cancel(handle)` | Drops a task. Returns false if it is not running. |
 | `PendingTasks()` | How many tasks are still alive |
+| `SpawnTask(source[, name])`, `Track(handle)`, `Await(task)` | A `TaskHandle` that keeps how a task ended and what it returned; see [Async tasks and promises](async.md#task-handles) |
 
 ```cpp
 const std::uint64_t handle = state.Spawn("for i = 1, 3 do wait(1) print(i) end");
@@ -133,7 +134,9 @@ registry.Register("download", [](std::string url) {
 });
 ```
 
-The wake is queued and applied at the state's next `Tick`, or when `Execute` pumps; the values function runs there, on the state's thread, and pushes what the parked call returns.
+The wake is queued and applied at the state's next `Tick`, or when `Execute` or `Await` pumps; the values function runs there, on the state's thread, and pushes what the parked call returns. A values function that pushes one value and returns `-1` makes the parked call raise that value as an error instead.
+
+For work that produces a value, a `Promise` does all of this for you; see [Async tasks and promises](async.md).
 
 ## Waiting for an event
 
@@ -213,6 +216,8 @@ How `require` behaves:
 
 Calling `SetModuleLoader` again replaces the loader and keeps the modules already loaded. `require` also appears in `Symbols()` and the generated definitions.
 
+A loaded module can be run again with `ReloadModule`, forgotten with `UnloadModule`, and watched on disk with `ModuleWatcher`; see [Hot reloading](hot-reloading.md).
+
 ## Failures in background tasks
 
 `Execute` returns its own script's failure. Nothing returns the failure of a task nobody is waiting for, so `StateOptions::OnTaskError` does:
@@ -247,4 +252,4 @@ Making a task and compiling its source can run out of memory when a limit is set
 
 ---
 
-[← Previous: Classes and userdata](classes-and-userdata.md) · [Documentation index](README.md) · [Next: Signals and delegates →](signals-and-delegates.md)
+[← Previous: Classes and userdata](classes-and-userdata.md) · [Documentation index](README.md) · [Next: Async tasks and promises →](async.md)

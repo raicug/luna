@@ -27,6 +27,29 @@ std::string_view ParentOf(std::string_view Qualified) {
                                        : Qualified.substr(0, Dot);
 }
 
+std::string TypeOfValue(const OwnedValue &Value) {
+  switch (Value.Kind()) {
+  case ValueCategory::Boolean:
+    return "boolean";
+  case ValueCategory::Number:
+    return "number";
+  case ValueCategory::String:
+    return "string";
+  case ValueCategory::Table:
+    return "{[any]: any}";
+  case ValueCategory::Userdata:
+    if (const OwnedValue::InstanceRef *Ref = Value.AsInstance();
+        Ref && Ref->TypeToken) {
+      std::string Text;
+      AppendClassReference(Text, Ref->TypeToken);
+      return Text;
+    }
+    return "any";
+  default:
+    return "any";
+  }
+}
+
 // What tostring gives an enumerator: the closure's one upvalue.
 int EnumItemText(lua_State *L) {
   lua_pushvalue(L, lua_upvalueindex(1));
@@ -169,7 +192,9 @@ int OverloadThunk(lua_State *L, void *Context) {
   for (const OverloadSlot &Slot : Set->Slots) {
     if (Slot.Accept && !Slot.Accept(L, Slot.Context))
       continue;
-    return Slot.Thunk(L, Slot.Context);
+    // Through the candidate's header, which call statistics may have pointed
+    // at a counting thunk.
+    return static_cast<CallableHeader *>(Slot.Context)->Thunk(L, Slot.Context);
   }
 
   // A method's receiver is not one of its arguments, so it is not counted here.
@@ -496,6 +521,9 @@ void LinkBatch(Runtime &R, Batch &Pending, std::string &Error) {
       }
 
       const std::string Qualified = Entry.Name + "." + Call.Name;
+      SymbolSource Source;
+      Source.Describe = Call.Call.Describe;
+      Source.Skip = Offset;
       World.AddSymbol(
           Qualified,
           Overloaded                       ? SymbolKind::OverloadSet
@@ -503,7 +531,8 @@ void LinkBatch(Runtime &R, Batch &Pending, std::string &Error) {
           : Call.Kind == Category::Factory ? SymbolKind::Factory
                                            : SymbolKind::StaticMethod,
           Call.Call.Arity < 0 ? -1 : Call.Call.Arity - Offset,
-          Call.Call.Required < 0 ? -1 : Call.Call.Required - Offset);
+          Call.Call.Required < 0 ? -1 : Call.Call.Required - Offset,
+          std::move(Source));
     }
 
     for (StagedProperty &Property : Entry.Properties) {
@@ -512,13 +541,22 @@ void LinkBatch(Runtime &R, Batch &Pending, std::string &Error) {
         SetResolvable(World, L, Info->SettersRef, Property.Name,
                       Property.Setter);
 
-      World.AddSymbol(Entry.Name + "." + Property.Name, SymbolKind::Property);
+      SymbolSource Source;
+      Source.Describe = Property.Getter.Describe;
+      Source.FromReturn = true;
+      Source.ReadOnly = !Property.Writable;
+      World.AddSymbol(Entry.Name + "." + Property.Name, SymbolKind::Property,
+                      -1, -1, std::move(Source));
     }
 
     for (StagedField &Field : Entry.Fields) {
       SetResolvable(World, L, Info->MembersRef, Field.Name, Field.Getter);
       SetResolvable(World, L, Info->SettersRef, Field.Name, Field.Setter);
-      World.AddSymbol(Entry.Name + "." + Field.Name, SymbolKind::Field);
+      SymbolSource Source;
+      Source.Describe = Field.Getter.Describe;
+      Source.FromReturn = true;
+      World.AddSymbol(Entry.Name + "." + Field.Name, SymbolKind::Field, -1, -1,
+                      std::move(Source));
     }
 
     if (!HasField(L, Info->MembersRef, "IsA")) {
@@ -529,14 +567,23 @@ void LinkBatch(Runtime &R, Batch &Pending, std::string &Error) {
     for (StagedConstant &Constant : Entry.Constants) {
       PushOwnedValue(L, Constant.Value);
       SetFieldFromTop(World, L, PublicRef, Constant.Name);
-      World.AddSymbol(Entry.Name + "." + Constant.Name, SymbolKind::Constant);
+      SymbolSource Source;
+      Source.Value = TypeOfValue(Constant.Value);
+      World.AddSymbol(Entry.Name + "." + Constant.Name, SymbolKind::Constant,
+                      -1, -1, std::move(Source));
     }
 
     LinkInto(L, World, Entry.Name, PublicRef, Error);
     if (!Error.empty())
       break;
 
-    World.AddSymbol(Entry.Name, SymbolKind::Class);
+    SymbolSource ClassSource;
+    ClassSource.Token = Entry.Token;
+    ClassSource.Value = Entry.TypeName;
+    if (const ClassInfo *Base = World.Class(Info->BaseId))
+      ClassSource.BaseToken = Base->Token;
+    World.AddSymbol(Entry.Name, SymbolKind::Class, -1, -1,
+                    std::move(ClassSource));
     if (Info->BaseId != NoType) {
       if (const ClassInfo *Base = World.Class(Info->BaseId))
         World.InheritSymbols(Base->Name, Entry.Name);
@@ -560,7 +607,8 @@ void LinkBatch(Runtime &R, Batch &Pending, std::string &Error) {
 
     World.AddSymbol(Entry.Name,
                     Overloaded ? SymbolKind::OverloadSet : SymbolKind::Function,
-                    Entry.Call.Arity, Entry.Call.Required);
+                    Entry.Call.Arity, Entry.Call.Required,
+                    SymbolSource{Entry.Call.Describe});
   }
 
   if (!Error.empty())
@@ -574,7 +622,10 @@ void LinkBatch(Runtime &R, Batch &Pending, std::string &Error) {
     if (!Error.empty())
       break;
 
-    World.AddSymbol(Entry.Name, SymbolKind::Constant);
+    SymbolSource Source;
+    Source.Value = TypeOfValue(Entry.Value);
+    World.AddSymbol(Entry.Name, SymbolKind::Constant, -1, -1,
+                    std::move(Source));
   }
 
   if (!Error.empty())
@@ -592,7 +643,10 @@ void LinkBatch(Runtime &R, Batch &Pending, std::string &Error) {
       }
 
       lua_setfield(L, -2, Value.Name.c_str());
-      World.AddSymbol(Entry.Name + "." + Value.Name, SymbolKind::Enumerator);
+      SymbolSource Source;
+      Source.Value = Entry.AsObjects ? "EnumItem" : "number";
+      World.AddSymbol(Entry.Name + "." + Value.Name, SymbolKind::Enumerator,
+                      -1, -1, std::move(Source));
     }
 
     for (const std::pair<std::string, std::string> &Alias : Entry.Aliases) {
@@ -602,8 +656,10 @@ void LinkBatch(Runtime &R, Batch &Pending, std::string &Error) {
         continue;
       }
       lua_setfield(L, -2, Alias.first.c_str());
+      SymbolSource Source;
+      Source.Value = Entry.AsObjects ? "EnumItem" : "number";
       World.AddSymbol(Entry.Name + "." + Alias.first,
-                      SymbolKind::EnumeratorAlias);
+                      SymbolKind::EnumeratorAlias, -1, -1, std::move(Source));
     }
     lua_setreadonly(L, -1, 1);
 
@@ -659,7 +715,11 @@ void LinkBatch(Runtime &R, Batch &Pending, std::string &Error) {
     if (!Error.empty())
       break;
 
-    World.AddSymbol(Entry.Name, SymbolKind::Constant);
+    SymbolSource Source;
+    Source.Describe = Entry.Factory.Describe;
+    Source.FromReturn = true;
+    World.AddSymbol(Entry.Name, SymbolKind::Constant, -1, -1,
+                    std::move(Source));
   }
 
   if (!Error.empty())

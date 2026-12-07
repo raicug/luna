@@ -34,6 +34,23 @@ Measured with MSVC `/O2 /Ob2`.
 | `task.spawn` of a function that returns at once | none | 318 ns | | **318 ns** | 10 µs |
 | 8 scripts on 1 thread | none | 1 thread | | | 1 + 8 |
 
+### The opt-in tools
+
+Each tool is measured twice. Used and then switched off, or attached and idle, it runs a hot path against a plain state, and the gate is on the difference: a tool that is off must cost nothing. On, it records what the tool costs while it runs.
+
+| Workload | Compared with | Tool | Plain | Delta | Gate |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Method call, call statistics used then off | the same call in a plain state | 59 ns | 57 ns | **2 ns** | 10 ns |
+| Method call, counted and timed | the same call in a plain state | 115 ns | 56 ns | **59 ns** | 200 ns |
+| Luau call loop, profiler used then stopped | the same loop in a plain state | 18 ns | 18 ns | **0 ns** | 3 ns |
+| Luau call loop, profiler sampling | the same loop in a plain state | 31 ns | 18 ns | **13 ns** | 30 ns |
+| Luau call loop, debugger attached, a breakpoint elsewhere | the same loop in a plain state | 17 ns | 18 ns | **0 ns** | 3 ns |
+| `require` of a loaded module | the same cache lookup written in Luau | 70 ns | 74 ns | **−4 ns** | 60 ns |
+| Promise: await, resolve and resume | none | 961 ns | | **961 ns** | 20 µs |
+| `Definitions()`, 240 functions and 100 properties | none | 0.42 ms | | **0.42 ms** | 50 ms |
+
+The call loop is a Luau function called two million times, three safepoints per iteration, so it is what the interrupt hook would slow down. The existing workloads above are unchanged by the tools: none of them adds work to a call, a yield or a tick.
+
 With `-DLUNA_ENABLE_LTO=ON`, which lets the compiler inline across luna and Luau, a property read takes 44 ns (6 ns faster than the hand-written Luau), a method call 43 ns (7 ns over it), a `Vector3` add 116 ns, `Delegate::Invoke` 53 ns and `task.spawn` 300 ns. The rest do not change measurably.
 
 The `task.wait(0)` workload calls a chunk that waits and is never resumed, so it measures making a task while 50,000 others are still parked, garbage collector work included.
@@ -54,7 +71,8 @@ A bound property read is a metamethod call, so it is compared against a Luau met
 - **An idle tick is free.** The scheduler keeps a lower bound on the next wake time, lowered by every write to a task's wake time and recomputed by each full walk, so a `Tick` before it returns at once instead of walking every waiting task. `Cancel` finds a task by binary search, since tasks are kept in handle order, and `HasWaiters` and `Wake` use a count per wait key.
 - **A host call reuses its thread.** `Delegate::Invoke` runs on one spare thread kept for the life of the state; only an invoke made while another is running makes a new one.
 - **A fire calls handlers in place.** Signals keep their handlers in a deque and only mark a handler disconnected during a fire, so the fire walks the live list instead of copying it.
-- **Safepoints cost nothing until asked.** The interrupt hook is not installed until a budget or a `RequestInterrupt` needs it.
+- **Safepoints cost nothing until asked.** The interrupt hook is not installed until a budget, a `RequestInterrupt`, the profiler or a debugger's pause request needs it, and the profiler and the debugger take it away when they are done.
+- **Tools that are off are not on the path.** Call statistics swap a callable's thunk for a counting one and put it back when switched off, so an uncounted call runs exactly as before. A debugger's breakpoint patches one instruction of the chunks it names; a profiler or debugger that is off is a null pointer the scheduler and the interrupt hook check.
 
 ## Where time goes
 
@@ -72,8 +90,8 @@ Registering is a one-time cost. 360 registrations take about 0.8 ms, dominated b
 
 ## Reproducing
 
-`LunaBench` prints `pass` or `FAIL` beside each gate and a summary line, `N of M gates met`. It exits 0 either way, so a CI step has to read the summary. The gates are generous on purpose: they catch a regression of an order of magnitude, not 5%.
+`LunaBench` prints `pass` or `FAIL` beside each of its 19 gates and a summary line, `N of M gates met`. It exits 0 either way, so a CI step has to read the summary. The gates are generous on purpose: they catch a regression of an order of magnitude, not 5%.
 
 ---
 
-[← Previous: Reflection and definitions](reflection-and-definitions.md) · [Documentation index](README.md) · [Next: Architecture →](architecture.md)
+[← Previous: Debugging](debugging.md) · [Documentation index](README.md) · [Next: Architecture →](architecture.md)

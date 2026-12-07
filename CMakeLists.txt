@@ -71,6 +71,9 @@ add_library(luna STATIC
     src/docs.cpp
     src/tasklib.cpp
     src/signals.cpp
+    src/stats.cpp
+    src/debug.cpp
+    src/async.cpp
 )
 
 add_library(luna::luna ALIAS luna)

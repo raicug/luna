@@ -8,8 +8,10 @@
 
 #include <cstdlib>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -18,6 +20,44 @@
 
 namespace luna {
 namespace detail {
+struct TaskRecord;
+struct StatsCore;
+struct ProfilerCore;
+struct DebugCore;
+
+// The tools are defined in their own files, so Runtime holds them through a
+// deleter those files define.
+struct ToolDelete {
+  void operator()(StatsCore *Core) const noexcept;
+  void operator()(ProfilerCore *Core) const noexcept;
+  void operator()(DebugCore *Core) const noexcept;
+};
+
+// Wakes posted from other threads, applied on the state's own thread. Shared,
+// so a promise settled after its state is gone posts somewhere harmless.
+struct Mailbox {
+  std::mutex Lock;
+  std::condition_variable Posted;
+  std::vector<std::pair<const void *, std::function<int(void *)>>> Entries;
+  std::atomic<bool> Full{false};
+  bool Open = true;
+};
+
+// What a TaskHandle reads: written on the state's thread as the task ends.
+struct TaskRecord {
+  Runtime *Owner = nullptr;
+  std::shared_ptr<Liveness> Life;
+  std::uint64_t Id = 0;
+  std::atomic<TaskStatus> Status{TaskStatus::Running};
+  ErrorDiagnostic Error;
+  ValuePack Results;
+  std::vector<std::function<void(const TaskHandle &)>> Callbacks;
+
+  static void Settle(const std::shared_ptr<TaskRecord> &Record,
+                     TaskStatus Status, ErrorDiagnostic Error,
+                     ValuePack Results);
+};
+
 struct Task {
   lua_State *Co = nullptr;
   int ThreadRef = LUA_NOREF;
@@ -44,6 +84,9 @@ struct Task {
   // The call that parked the task returns the seconds that passed.
   bool Elapsed = false;
   double Since = 0.0;
+
+  // Set when the host holds a TaskHandle for this task: its result is kept.
+  std::shared_ptr<TaskRecord> Record;
 };
 
 struct MemoryArena {
@@ -103,9 +146,7 @@ struct Runtime {
   // lowers it (NoteDue), and a full walk recomputes it.
   double NextDue = 0.0;
   // Wakes posted by other threads, applied on the state's own thread.
-  std::mutex InboxLock;
-  std::vector<std::pair<const void *, std::function<int(void *)>>> Inbox;
-  std::atomic<bool> InboxFull{false};
+  std::shared_ptr<Mailbox> Mail = std::make_shared<Mailbox>();
   // Finished entries not yet reclaimed, and how many scheduler loops are
   // active.
   std::size_t DeadTasks = 0;
@@ -119,15 +160,22 @@ struct Runtime {
   // What require reads modules through, and whether require is installed.
   ModuleLoader Modules;
   bool RequireInstalled = false;
-  explicit Runtime(State *InOwner) : Owner(InOwner), World(nullptr) {}
-
-  ~Runtime() {
-    Token->Alive.store(false, std::memory_order_release);
-    World.Release();
-    if (L)
-      lua_close(L);
-    L = nullptr;
+  int ModuleCacheRef = LUA_NOREF;
+  int ReloadRef = LUA_NOREF;
+  std::uint64_t FailedTasks = 0;
+  // Every bound callable pushed into this VM, on a circular list with this as
+  // its head, so call statistics can reach callables that already exist.
+  CallableHeader Callables;
+  // The opt-in tools. Null until asked for, so a state that never uses them
+  // pays a null check where they hook in, and nothing on a call.
+  std::unique_ptr<StatsCore, ToolDelete> Stats;
+  std::unique_ptr<ProfilerCore, ToolDelete> Profiler;
+  std::unique_ptr<DebugCore, ToolDelete> Debug;
+  explicit Runtime(State *InOwner) : Owner(InOwner), World(nullptr) {
+    Callables.Prev = Callables.Next = &Callables;
   }
+
+  ~Runtime();
 
   void RequestStop(std::string Reason) {
     {
@@ -175,6 +223,22 @@ inline Runtime *RuntimeFromLua(lua_State *L) noexcept {
   lua_Callbacks *Callbacks = lua_callbacks(L);
   return Callbacks ? static_cast<Runtime *>(Callbacks->userdata) : nullptr;
 }
+
+void DebugInterrupt(Runtime &R, lua_State *L);
+bool DebugPauseWanted(const Runtime &R) noexcept;
+void DebugForget(Runtime &R, lua_State *Thread) noexcept;
+void DebugNoteChunk(Runtime &R, lua_State *L, const char *Name);
+void DebugRelease(Runtime &R) noexcept;
+int ResumeAfterBreak(Runtime &R, lua_State *Co);
+void ProfilerSample(Runtime &R, lua_State *L);
+bool ProfilerDue(const Runtime &R) noexcept;
+void StopTools(Runtime &R) noexcept;
+void ArmInterrupt(lua_State *L);
+void DisarmInterruptIfIdle(Runtime &R);
+void PostToMailbox(Mailbox &Mail, const void *Key,
+                   std::function<int(void *)> Values);
+void FinishRecord(Runtime &R, std::size_t Index, const ErrorDiagnostic *Failure);
+void DropRecord(Runtime &R, std::size_t Index);
 
 inline Model *ModelFromLua(lua_State *L) noexcept {
   Runtime *R = RuntimeFromLua(L);

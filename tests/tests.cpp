@@ -1,8 +1,11 @@
 #include <luna/luna.hpp>
 
+#include <Luau/Parser.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1198,20 +1201,25 @@ void TestDefinitions() {
 
   const std::string Body = F.State.Definitions();
   Check(!Body.empty(), "definitions are generated");
-  Check(Body.find("declare Plain: (any) -> any") != std::string::npos,
-        "a function declares its arity");
-  Check(Body.find("declare WithOptionals: (any, any?) -> any") !=
+  Check(Body.find("declare Plain: (number) -> number") != std::string::npos,
+        "a function declares its parameter and return types");
+  Check(Body.find("declare WithOptionals: (number, number?) -> number") !=
             std::string::npos,
         "an optional tail is marked optional");
-  Check(Body.find("declare Overloaded: (...any) -> any") != std::string::npos,
-        "an overload set is declared variadic");
-  Check(Body.find("declare Point: {") != std::string::npos,
-        "a class becomes a shape");
-  Check(Body.find("    Tag: any,") != std::string::npos, "a field is declared");
-  Check(Body.find("    Sum: () -> any,") != std::string::npos,
-        "a method excludes the receiver from its arity");
-  Check(Body.find("declare Tools: {\n    Text: {\n        Trim: (any) -> "
-                  "any,\n    },\n}") != std::string::npos,
+  Check(Body.find("declare Overloaded: (() -> number) & ((number) -> "
+                  "number)") != std::string::npos,
+        "an overload set is declared as an intersection of its candidates");
+  Check(Body.find("declare extern type Point with") != std::string::npos &&
+            Body.find("declare Point: {") != std::string::npos,
+        "a class becomes an extern type and a table of its static members");
+  Check(Body.find("    Tag: number\n") != std::string::npos,
+        "a field is declared with its type");
+  Check(Body.find("    function Sum(self): number\n") != std::string::npos,
+        "a method is declared with self and its return type");
+  Check(Body.find("    new: () -> Point?,") != std::string::npos,
+        "a factory returning a pointer may return nil");
+  Check(Body.find("declare Tools: {\n    Text: {\n        Trim: (string) -> "
+                  "string,\n    },\n}") != std::string::npos,
         "a namespace nests inside its parent");
   Check(Body.find("declare Tools: any") == std::string::npos,
         "a name with members is not declared as a value");
@@ -1276,13 +1284,13 @@ void TestBaseClasses() {
         "an inherited operator applies to the derived class");
 
   const std::string ChildDefinition = F.State.Definitions();
-  const std::size_t ChildBlock = ChildDefinition.find("declare Child:");
+  const std::size_t ChildBlock =
+      ChildDefinition.find("declare extern type Child extends Root with");
+  const std::size_t ChildEnd = ChildDefinition.find("end\n", ChildBlock);
   Check(ChildBlock != std::string::npos &&
-            ChildDefinition.find("Doubled", ChildBlock) <
-                ChildDefinition.find("declare", ChildBlock + 1) &&
-            ChildDefinition.find("Extra", ChildBlock) <
-                ChildDefinition.find("declare", ChildBlock + 1),
-        "a derived definition lists inherited and own members");
+            ChildDefinition.find("Extra: number", ChildBlock) < ChildEnd &&
+            ChildDefinition.find("Doubled", ChildBlock) > ChildEnd,
+        "a derived class extends its base and declares only its own members");
 
   luna::ClassBuilder<Child> Override = F.State.Bindings().RegisterClass<Child>(
       "Child", luna::StableTypeKey("t.Child"));
@@ -2088,7 +2096,7 @@ void TestDiagnosticsAndDefinitions() {
   F.State.Bindings().RegisterFunction("repeat",
                                       [](double Value) { return Value; });
   const std::string Body = F.State.Definitions();
-  Check(Body.find("[\"end\"]: (any) -> any") != std::string::npos,
+  Check(Body.find("[\"end\"]: (number) -> number") != std::string::npos,
         "a keyword member is quoted in a table type");
   Check(Body.find("declare repeat") == std::string::npos,
         "a global named like a keyword is not declared");
@@ -2991,6 +2999,750 @@ void TestMethodCalls() {
       "local r = Root.new()\nassert(r:Tripled() == 3 and r:Doubled() == 2)");
 }
 
+enum class Shade { Light = 1, Dark = 2 };
+enum class Tone { Calm = 1, Loud = 2 };
+
+// Definitions are declaration syntax, so Luau's own parser checks them.
+bool ParsesAsDefinitions(const std::string &Text, std::string &Problem) {
+  Luau::Allocator Allocator;
+  Luau::AstNameTable Names(Allocator);
+  Luau::ParseOptions Options;
+  Options.allowDeclarationSyntax = true;
+  const Luau::ParseResult Parsed =
+      Luau::Parser::parse(Text.data(), Text.size(), Names, Allocator, Options);
+  if (Parsed.errors.empty())
+    return true;
+  Problem = Parsed.errors.front().getMessage() + " on line " +
+            std::to_string(Parsed.errors.front().getLocation().begin.line + 1);
+  return false;
+}
+
+void TestTypedDefinitions() {
+  Fixture F;
+  luna::BindingRegistry Registry = F.State.Bindings();
+  luna::ClassBuilder<Point> Points =
+      Registry.RegisterClass<Point>("Geo.Point", luna::StableTypeKey("td.Point"));
+  Points.Factory("new", [](double X, double Y) { return Point{X, Y}; });
+  Points.Property("Length",
+                  [](const Point &P) { return std::sqrt(P.X * P.X + P.Y * P.Y); });
+  Points.Property(
+      "X", [](const Point &P) { return P.X; },
+      [](Point &P, double Value) { P.X = Value; });
+  Points.Method("Scaled", &Point::Scaled);
+  Points.Method("Text", &Point::Text);
+  Points.Method("Move", [](Point &P, double Dx) { P.X += Dx; });
+  Points.Method("Move", [](Point &P, double Dx, double Dy) {
+    P.X += Dx;
+    P.Y += Dy;
+  });
+  Points.Constant("Origin", luna::OwnedValue(0.0));
+  Check(Points.Commit().IsSuccess(), "a typed class registers");
+
+  Registry.Register("Sum", [](std::vector<double> Values) {
+    double Total = 0.0;
+    for (const double Value : Values)
+      Total += Value;
+    return Total;
+  });
+  Registry.Register("Count", [](std::map<std::string, double> Table) {
+    return static_cast<double>(Table.size());
+  });
+  Registry.Register("Split", [](std::string Text) {
+    return std::make_tuple(Text, static_cast<double>(Text.size()), true);
+  });
+  Registry.Register("Find",
+                    [](std::string) -> std::optional<Point> { return std::nullopt; });
+  Registry.Register("Each", [](luna::Delegate<bool(double, std::string)>) {});
+  Registry.Register("Print", [](std::string, luna::ArgumentPack) {});
+  Registry.Register("Later", [] { return luna::Promise<double>(); });
+  Registry.RegisterEnum<Shade>("Shade")
+      .Value("Light", Shade::Light)
+      .Value("Dark", Shade::Dark)
+      .Commit();
+  Registry.RegisterEnum<Tone>("Tone")
+      .AsObjects()
+      .Value("Calm", Tone::Calm)
+      .Value("Loud", Tone::Loud)
+      .Commit();
+  Registry.RegisterNamespace("Geo")
+      .RegisterConstant("Scale", luna::OwnedValue(2.0))
+      .Commit();
+  static luna::Signal<void(double, std::string)> Changed;
+  luna::RegisterSignal(Registry, "Changed", luna::StableTypeKey("td.Changed"),
+                       Changed);
+
+  const std::string Body = F.State.Definitions();
+  auto Has = [&Body](const char *Text) {
+    return Body.find(Text) != std::string::npos;
+  };
+  Check(Has("declare extern type Point with\n"),
+        "a namespaced class is declared by its last name");
+  Check(Has("    read Length: number\n"), "a property without a setter is read");
+  Check(Has("    X: number\n"), "a property with a setter is writable");
+  Check(Has("    function Scaled(self, arg1: number): Point\n"),
+        "a method names its parameter and return types, a class by name");
+  Check(Has("    function Text(self): string\n"), "a const method is declared");
+  Check(Has("    Move: ((self: Point, number) -> ()) & ((self: Point, number, "
+            "number) -> ())\n"),
+        "an overloaded method is an intersection that takes self");
+  Check(Has("    function IsA(self, arg1: string): boolean\n"),
+        "IsA, which luna installs, is declared");
+  Check(Has("        new: (number, number) -> Point,\n") &&
+            Has("        Origin: number,\n") && Has("    Scale: number,\n"),
+        "statics and constants sit in the namespace's table");
+  Check(Has("declare Sum: ({number}) -> number"), "a vector is an array type");
+  Check(Has("declare Count: ({[string]: number}) -> number\n"),
+        "a map is an indexer type");
+  Check(Has("declare Split: (string) -> (string, number, boolean)\n"),
+        "a tuple returns several values");
+  Check(Has("declare Find: (string) -> Point?\n"),
+        "an optional return may be nil");
+  Check(Has("declare Each: ((number, string) -> boolean) -> ()\n"),
+        "a delegate parameter is a function type");
+  Check(Has("declare Print: (string, ...any) -> ()\n"),
+        "an ArgumentPack makes the rest variadic");
+  Check(Has("declare Later: () -> number\n"),
+        "a promise returns what it resolves with");
+  Check(Has("declare Shade: {\n    Dark: number,\n    Light: number,\n}"),
+        "a plain enum's values are numbers");
+  Check(Has("declare extern type EnumItem with\n") &&
+            Has("    Calm: EnumItem,\n"),
+        "an enum of objects declares EnumItem");
+  Check(Has("    function Connect(self, arg1: (number, string) -> ()): number\n") &&
+            Has("declare Changed: Changed"),
+        "a signal's Connect takes a typed handler, and the global is the "
+        "instance");
+
+  std::string Problem;
+  Check(ParsesAsDefinitions(Body, Problem),
+        "Luau parses the definitions" +
+            (Problem.empty() ? std::string() : ": " + Problem));
+
+  const luna::ReflectionSnapshot Snapshot = F.State.Reflection();
+  const luna::SymbolType *Sum = nullptr;
+  const luna::SymbolType *Move = nullptr;
+  for (const luna::Symbol &Entry : Snapshot.Symbols()) {
+    if (Entry.QualifiedName() == "Sum")
+      Sum = Entry.Type();
+    if (Entry.QualifiedName() == "Geo.Point.Move")
+      Move = Entry.Type();
+  }
+  Check(Sum && Sum->Parameters.size() == 1 && Sum->Parameters[0] == "{number}" &&
+            Sum->Returns == "number" && !Sum->Method,
+        "a symbol reports its parameter and return types");
+  Check(Move && Move->Method && Move->Overloads.size() == 2 &&
+            Move->Overloads[1].Parameters.size() == 2,
+        "an overloaded method reports each candidate without its receiver");
+}
+
+const luna::CallStatistic *FindCall(const std::vector<luna::CallStatistic> &List,
+                                    const std::string &Name) {
+  for (const luna::CallStatistic &Entry : List) {
+    if (Entry.Name == Name)
+      return &Entry;
+  }
+  return nullptr;
+}
+
+void TestCallStatistics() {
+  Fixture F;
+  luna::BindingRegistry Registry = F.State.Bindings();
+  Registry.Register("Add", [](double A, double B) { return A + B; });
+  luna::ClassBuilder<Point> Points =
+      Registry.RegisterClass<Point>("Point", luna::StableTypeKey("cs.Point"));
+  Points.Factory("new", [] { return Point{1.0, 2.0}; });
+  Points.Method("Sum", &Point::Sum);
+  Points.Field("X", &Point::X);
+  Points.Commit();
+
+  Check(F.Run("for i = 1, 10 do Add(i, i) end"), "calls run before counting");
+  Check(F.State.CallStatistics().empty(), "nothing is counted until asked");
+  Check(!F.State.Statistics().CallStatistics, "call statistics start off");
+
+  F.State.EnableCallStatistics();
+  Check(F.State.Statistics().CallStatistics, "call statistics are on");
+  Check(F.Run("for i = 1, 5 do Add(i, i) end\n"
+              "local p = Point.new()\n"
+              "for i = 1, 3 do local s = p:Sum() local x = p.X end\n"
+              "p.X = 4"),
+        "counted calls still work");
+  std::vector<luna::CallStatistic> Stats = F.State.CallStatistics();
+  const luna::CallStatistic *Add = FindCall(Stats, "Add");
+  const luna::CallStatistic *Sum = FindCall(Stats, "Point.Sum");
+  const luna::CallStatistic *Field = FindCall(Stats, "Point.X");
+  const luna::CallStatistic *New = FindCall(Stats, "Point.new");
+  Check(Add && Add->Calls == 5 && Add->Time.count() > 0,
+        "a function's calls are counted and timed");
+  Check(Sum && Sum->Calls == 3, "a method call through __namecall is counted");
+  Check(Field && Field->Calls == 4, "a field's reads and writes are counted");
+  Check(New && New->Calls == 1, "a factory is counted");
+
+  Check(F.Run("assert(not pcall(Add, 'x', 1))"), "a bad call fails as before");
+  Stats = F.State.CallStatistics();
+  Add = FindCall(Stats, "Add");
+  Check(Add && Add->Calls == 6 && Add->Errors == 1,
+        "a call that raises is counted as an error");
+
+  Registry.Register("Late", [] { return 1.0; });
+  Registry.Register("Add", [](std::string A, std::string B) { return A + B; });
+  Check(F.Run("Late() Late() assert(Add('a', 'b') == 'ab')"),
+        "callables registered while counting work");
+  Stats = F.State.CallStatistics();
+  Check(FindCall(Stats, "Late") && FindCall(Stats, "Late")->Calls == 2,
+        "a callable registered while counting is counted");
+  Check(FindCall(Stats, "Add") && FindCall(Stats, "Add")->Calls == 7,
+        "an overload's calls count under its name");
+
+  F.State.DisableCallStatistics();
+  Check(F.Run("Add(1, 2) Late() local p = Point.new() p:Sum()"),
+        "calls work once counting stops");
+  Stats = F.State.CallStatistics();
+  Check(FindCall(Stats, "Late") && FindCall(Stats, "Late")->Calls == 2,
+        "nothing is counted once disabled");
+
+  F.State.ResetCallStatistics();
+  Check(F.State.CallStatistics().empty(), "a reset clears the counts");
+  F.State.EnableCallStatistics({false});
+  Check(F.Run("Add(1, 2)"), "an untimed count runs the call");
+  Stats = F.State.CallStatistics();
+  Add = FindCall(Stats, "Add");
+  Check(Add && Add->Calls == 1 && Add->Time.count() == 0,
+        "untimed counting counts without timing");
+  F.State.DisableCallStatistics();
+}
+
+void TestRuntimeStatistics() {
+  luna::StateOptions Options;
+  Options.MemoryLimitBytes = 64u << 20;
+  luna::State State(Options);
+  luna::BindingRegistry Registry = State.Bindings();
+  (void)luna::RegisterTaskLibrary(Registry);
+  static int Key = 0;
+  Registry.Register("park", [] { luna::WaitForSignal(&Key); });
+
+  const luna::RuntimeStatistics Before = State.Statistics();
+  Check(Before.MemoryUsed > 0 && Before.MemoryLimit == (64u << 20) &&
+            Before.GcHeapBytes > 0 && Before.GcRunning,
+        "memory and the collector are reported");
+  Check(Before.Tasks == 0 && Before.Symbols > 0 && Before.Callables > 0,
+        "an idle state has symbols and callables and no tasks");
+
+  (void)State.Spawn("wait(5)");
+  (void)State.Spawn("wait(5)");
+  (void)State.Spawn("park()");
+  (void)State.Spawn("error('boom')");
+  const luna::RuntimeStatistics During = State.Statistics();
+  Check(During.Tasks == 3 && During.TasksSleeping == 2 &&
+            During.TasksParked == 1 && During.TasksReady == 0,
+        "tasks are counted by what they wait for");
+  Check(During.TasksStarted >= 4 && During.TasksFailed == 1,
+        "started and failed tasks are counted");
+
+  (void)State.Execute("junk = {} for i = 1, 20000 do junk[i] = {} end junk = nil");
+  Check(State.CollectGarbage() > 0, "a full collection frees what is garbage");
+}
+
+void TestProfiler() {
+  Fixture F;
+  luna::ProfilerOptions Options;
+  Options.Interval = std::chrono::microseconds(200);
+  Check(F.State.StartProfiler(Options), "the profiler starts");
+  Check(!F.State.StartProfiler(Options), "a second start is refused");
+  Check(F.State.IsProfiling() && F.State.Statistics().Profiling,
+        "the state reports profiling");
+  Check(F.Run("local function busy(n)\n"
+              "  local t = 0\n"
+              "  for i = 1, n do t = t + math.sqrt(i) end\n"
+              "  return t\n"
+              "end\n"
+              "local function outer()\n"
+              "  local start = os.clock()\n"
+              "  while os.clock() - start < 0.15 do busy(2000) end\n"
+              "end\n"
+              "outer()"),
+        "a profiled script runs");
+  const luna::ProfileReport Report = F.State.StopProfiler();
+  Check(!F.State.IsProfiling(), "the profiler stops");
+  Check(Report.Samples() > 5 && Report.Duration().count() > 0,
+        "samples are taken");
+  const luna::ProfileEntry *Busy = nullptr;
+  for (const luna::ProfileEntry &Entry : Report.Functions()) {
+    if (Entry.Function == "busy")
+      Busy = &Entry;
+  }
+  Check(Busy && Busy->Chunk == "luna" && Busy->Line == 1 && Busy->Self > 0 &&
+            Busy->Total >= Busy->Self,
+        "a hot function is found with its chunk and line");
+  Check(Report.Folded().find("outer (luna:6);busy (luna:1) ") !=
+            std::string::npos,
+        "the folded stacks run outermost first");
+
+  F.State.RequestInterrupt("stopped");
+  Check(!F.Run("while true do end"), "an interrupt still works after profiling");
+  F.State.ClearInterrupt();
+  Check(F.Run("local x = 0 for i = 1, 1000 do x = x + i end"),
+        "a script runs after the profiler stopped");
+}
+
+void TestPromises() {
+  Fixture F;
+  luna::BindingRegistry Registry = F.State.Bindings();
+  (void)luna::RegisterTaskLibrary(Registry);
+  std::vector<luna::Promise<double>> Pending;
+  Registry.Register("later", [&Pending] {
+    luna::Promise<double> Result;
+    Pending.push_back(Result);
+    return Result;
+  });
+  Registry.Register("ready", [] {
+    luna::Promise<std::string> Result;
+    Result.Resolve("now");
+    return Result;
+  });
+  Registry.Register("refused", [] {
+    luna::Promise<double> Result;
+    Result.Reject("no");
+    return Result;
+  });
+  Registry.Register("pair", [] {
+    luna::Promise<std::tuple<double, std::string>> Result;
+    Result.Resolve({1.0, "a"});
+    return Result;
+  });
+  Registry.Register("done", [] {
+    luna::Promise<> Result;
+    Result.Resolve();
+    return Result;
+  });
+  Registry.Register("abandoned", [] { return luna::Promise<double>(); });
+  Registry.Register("compute",
+                    [](double X) { return luna::Async([X] { return X * 2.0; }); });
+  Registry.Register("thrower", [] {
+    return luna::Async([]() -> double { throw std::runtime_error("bad input"); });
+  });
+  Registry.Register("future", [] {
+    return luna::FromFuture(std::async(std::launch::async, [] { return 7.0; }));
+  });
+
+  Check(F.Run("assert(ready() == 'now')"), "a settled promise gives its value");
+  Check(F.Run("local a, b = pair() assert(a == 1 and b == 'a')"),
+        "a promise of a tuple gives several values");
+  Check(F.Run("done()"), "a promise of nothing resolves");
+  std::string Error;
+  Check(!F.Run("refused()", &Error) && Error.find("no") != std::string::npos,
+        "a rejected promise raises its message");
+
+  luna::TaskHandle Waiting = F.State.SpawnTask("local v = later() return v + 1");
+  Check(!Waiting.IsDone() && Pending.size() == 1,
+        "a pending promise parks the task");
+  std::thread Worker([Settle = Pending.back()] { Settle.Resolve(41.0); });
+  Worker.join();
+  Check(!Waiting.IsDone(), "resolving from a thread waits for the state's thread");
+  F.State.Tick(0.0);
+  Check(Waiting.Status() == luna::TaskStatus::Succeeded &&
+            Waiting.Results().At(0).AsNumber() == 42.0,
+        "the task resumes with the value at the next tick");
+
+  luna::TaskHandle Rejected = F.State.SpawnTask("return later()");
+  std::thread Refuser([Settle = Pending.back()] { Settle.Reject("gone"); });
+  Refuser.join();
+  F.State.Tick(0.0);
+  Check(Rejected.Status() == luna::TaskStatus::Failed && Rejected.Error() &&
+            Rejected.Error()->Message().find("luna:1: gone") != std::string::npos,
+        "a rejection raises at the call that waited");
+
+  luna::TaskHandle Caught =
+      F.State.SpawnTask("local ok, e = pcall(later) return ok, e");
+  Pending.back().Reject("caught");
+  F.State.Tick(0.0);
+  Check(Caught.IsDone() && !Caught.Results().At(0).AsBoolean(true) &&
+            Caught.Results().At(1).AsString().find("caught") !=
+                std::string::npos,
+        "a script can catch a rejection with pcall");
+
+  luna::TaskHandle Abandoned = F.State.SpawnTask("return abandoned()");
+  F.State.Tick(0.0);
+  Check(Abandoned.Status() == luna::TaskStatus::Failed &&
+            Abandoned.Error()->Message().find("abandoned") != std::string::npos,
+        "a promise nobody keeps rejects");
+
+  luna::TaskHandle Computed = F.State.SpawnTask("return compute(21)");
+  Check(F.State.Await(Computed, std::chrono::milliseconds(5000)).IsSuccess() &&
+            Computed.Results().At(0).AsNumber() == 42.0,
+        "Async runs work on a thread and Await waits for it");
+  luna::TaskHandle Threw = F.State.SpawnTask("return thrower()");
+  (void)F.State.Await(Threw, std::chrono::milliseconds(5000));
+  Check(Threw.Status() == luna::TaskStatus::Failed &&
+            Threw.Error()->Message().find("bad input") != std::string::npos,
+        "an exception in Async work rejects the promise");
+  luna::TaskHandle Future = F.State.SpawnTask("return future()");
+  Check(F.State.Await(Future, std::chrono::milliseconds(5000)).IsSuccess() &&
+            Future.Results().At(0).AsNumber() == 7.0,
+        "FromFuture waits for a std::future");
+
+  luna::Delegate<double()> Held;
+  Registry.Register("hold", [&Held](luna::Delegate<double()> Fn) { Held = Fn; });
+  Check(F.Run("hold(function() return later() end)"), "a handler is held");
+  const auto Invoked = Held.Invoke();
+  Check(!Invoked.IsSuccess() &&
+            Invoked.Diagnostic().find("cannot wait here") != std::string::npos,
+        "a promise cannot be awaited where nothing can yield");
+
+  const luna::ExecutionResult Parked = F.State.Execute("later()");
+  Check(Parked.IsSuccess() && Parked.IsPending(),
+        "Execute of a script awaiting a promise is pending");
+}
+
+void TestTaskHandles() {
+  Fixture F;
+  luna::BindingRegistry Registry = F.State.Bindings();
+  (void)luna::RegisterTaskLibrary(Registry);
+
+  luna::TaskHandle Quick = F.State.SpawnTask("return 1, 'two', {3}");
+  Check(Quick.IsValid() && Quick.Status() == luna::TaskStatus::Succeeded &&
+            Quick.Results().Size() == 3 &&
+            Quick.Results().At(1).AsString() == "two" &&
+            Quick.Results().At(2).IsTable(),
+        "a task's return values are kept");
+
+  luna::TaskHandle Late = F.State.SpawnTask("wait(1) error('late')");
+  Check(!Late.IsDone() && Late.Id() != 0, "a waiting task is running");
+  F.State.Tick(1.0);
+  Check(Late.Status() == luna::TaskStatus::Failed && Late.Error() &&
+            Late.Error()->Message().find("late") != std::string::npos,
+        "a task's failure is kept");
+
+  luna::TaskHandle Broken = F.State.SpawnTask("this is not luau");
+  Check(Broken.Status() == luna::TaskStatus::Failed && Broken.Error() &&
+            Broken.Error()->Category() == luna::ErrorCategory::Compile,
+        "source that does not compile gives a failed handle");
+
+  luna::Delegate<double(double)> Held;
+  Registry.Register("hold",
+                    [&Held](luna::Delegate<double(double)> Fn) { Held = Fn; });
+  Check(F.Run("hold(function(x) wait(2) return x * 3 end)"), "a function is held");
+  const std::uint64_t Deferred = Held.Defer(5.0);
+  luna::TaskHandle Tracked = F.State.Track(Deferred);
+  Check(Tracked.IsValid() && !Tracked.IsDone() && Tracked.Id() == Deferred,
+        "a running task can be tracked by its handle");
+  bool Told = false;
+  Tracked.OnDone([&Told](const luna::TaskHandle &Done) {
+    Told = Done.Status() == luna::TaskStatus::Succeeded;
+  });
+  const double ClockBefore = F.State.Statistics().Clock;
+  Check(F.State.Await(Tracked).IsSuccess() &&
+            Tracked.Results().At(0).AsNumber() == 15.0 && Told,
+        "Await runs a task to its end and OnDone hears of it");
+  Check(F.State.Statistics().Clock >= ClockBefore + 2.0,
+        "Await moves the clock on as Execute does");
+  bool ToldAtOnce = false;
+  Tracked.OnDone([&ToldAtOnce](const luna::TaskHandle &) { ToldAtOnce = true; });
+  Check(ToldAtOnce, "OnDone on a finished task is called at once");
+
+  luna::TaskHandle Long = F.State.SpawnTask("wait(100)");
+  Check(Long.Cancel() && Long.Status() == luna::TaskStatus::Cancelled &&
+            Long.Error(),
+        "a cancelled task's handle says so");
+  Check(!F.State.Track(987654321).IsValid(), "an unknown handle is not tracked");
+
+  luna::Chunk Summed =
+      F.State.Load("local a, b = ... wait(1) return a + b", "sum");
+  luna::ValuePack Arguments;
+  Arguments.Append(luna::OwnedValue(2.0));
+  Arguments.Append(luna::OwnedValue(3.0));
+  luna::TaskHandle Started = Summed.Start(Arguments);
+  Check(Started.IsValid() && !Started.IsDone(), "a chunk starts as a task");
+  F.State.Tick(1.0);
+  Check(Started.Results().At(0).AsNumber() == 5.0,
+        "a chunk's task keeps what it returned");
+
+  static int Key = 0;
+  Registry.Register("park", [] { luna::WaitForSignal(&Key); });
+  luna::TaskHandle Parked = F.State.SpawnTask("park() return 'woken'");
+  Check(F.State.Await(Parked).IsPending(),
+        "awaiting a parked task with no time to wait is pending");
+  std::thread Poster([&F] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    F.State.PostWake(&Key);
+  });
+  const luna::ExecutionResult Woken =
+      F.State.Await(Parked, std::chrono::milliseconds(5000));
+  Poster.join();
+  Check(Woken.IsSuccess() && !Woken.IsPending() &&
+            Parked.Results().At(0).AsString() == "woken",
+        "Await waits for another thread's wake");
+}
+
+void TestModuleReload() {
+  Fixture F;
+  (void)luna::RegisterTaskLibrary(F.State.Bindings());
+  Check(!F.State.ReloadModule("counter").IsSuccess(),
+        "nothing reloads before require is installed");
+  std::map<std::string, std::string> Sources;
+  Sources["counter"] =
+      "local M = {} M.version = 1 function M.get() return 'v1' end return M";
+  Sources["number"] = "return 10";
+  Sources["slow"] = "task.wait(1) return { n = 1 }";
+  (void)F.State.SetModuleLoader(
+      [&Sources](std::string_view Name) -> std::optional<std::string> {
+        const auto Found = Sources.find(std::string(Name));
+        if (Found == Sources.end())
+          return std::nullopt;
+        return Found->second;
+      });
+  Check(F.Run("held = require('counter') getter = held.get\n"
+              "value = require('number') slow = require('slow')\n"
+              "assert(held.get() == 'v1')"),
+        "modules load");
+  Check(F.State.LoadedModules() ==
+            std::vector<std::string>{"counter", "number", "slow"},
+        "the loaded modules are listed");
+
+  Sources["counter"] = "local M = {} M.version = 2\n"
+                       "function M.get() return 'v2' end M.extra = true return M";
+  Check(F.State.ReloadModule("counter").IsSuccess(), "a module reloads");
+  Check(F.Run("assert(held.version == 2 and held.get() == 'v2' and held.extra)\n"
+              "assert(require('counter') == held)\n"
+              "assert(getter() == 'v1')"),
+        "a reloaded table is patched in place; a function taken out of it "
+        "stays the old one");
+  Sources["counter"] = "return { version = 3 }";
+  Check(F.State.ReloadModule("counter").IsSuccess() &&
+            F.Run("assert(held.get == nil and held.version == 3)"),
+        "a field the new body drops is removed");
+
+  Sources["number"] = "return 20";
+  Check(F.State.ReloadModule("number").IsSuccess() &&
+            F.Run("assert(value == 10 and require('number') == 20)"),
+        "a value that is not a table is replaced");
+  Sources["counter"] = "return { version = 4 }";
+  Check(F.State.ReloadModule("counter", luna::ReloadMode::Replace).IsSuccess() &&
+            F.Run("assert(held.version == 3)\n"
+                  "assert(require('counter').version == 4)"),
+        "Replace leaves the old table alone");
+
+  Sources["number"] = "return (";
+  const luna::ExecutionResult Bad = F.State.ReloadModule("number");
+  Check(!Bad.IsSuccess() && F.Run("assert(require('number') == 20)"),
+        "a reload that does not compile keeps the old value");
+  Sources["number"] = "error('broken')";
+  Check(!F.State.ReloadModule("number").IsSuccess() &&
+            F.Run("assert(require('number') == 20)"),
+        "a reload that fails keeps the old value");
+  Check(!F.State.ReloadModule("missing").IsSuccess(),
+        "a module that is not loaded cannot be reloaded");
+
+  Sources["slow"] = "task.wait(1) return { n = 2 }";
+  Check(F.State.ReloadModule("slow").IsSuccess() && F.Run("assert(slow.n == 2)"),
+        "a module body that waits reloads");
+
+  Check(F.State.UnloadModule("number") && !F.State.UnloadModule("number"),
+        "a module unloads once");
+  Sources["number"] = "return 30";
+  Check(F.Run("assert(require('number') == 30)"),
+        "an unloaded module runs again on the next require");
+
+  const std::filesystem::path Folder =
+      std::filesystem::temp_directory_path() / "luna-module-watch-test";
+  std::error_code Ignored;
+  std::filesystem::remove_all(Folder, Ignored);
+  std::filesystem::create_directories(Folder);
+  {
+    std::ofstream(Folder / "shapes.luau") << "return { sides = 3 }";
+  }
+  luna::State Watched;
+  luna::ModuleWatcher Watcher(Folder);
+  (void)Watched.SetModuleLoader(Watcher.Loader());
+  Check(Watched.Execute("shapes = require('shapes')").IsSuccess() &&
+            Watcher.Changed().empty(),
+        "a watched module loads and has not changed");
+  {
+    std::ofstream(Folder / "shapes.luau") << "return { sides = 4 }";
+  }
+  std::filesystem::last_write_time(
+      Folder / "shapes.luau",
+      std::filesystem::last_write_time(Folder / "shapes.luau") +
+          std::chrono::seconds(5));
+  const std::vector<std::string> Changed = Watcher.Changed();
+  Check(Changed == std::vector<std::string>{"shapes"},
+        "a written module file is reported");
+  for (const std::string &Name : Changed)
+    (void)Watched.ReloadModule(Name);
+  Check(Watcher.Changed().empty() &&
+            Watched.Execute("assert(shapes.sides == 4)").IsSuccess(),
+        "reloading a changed module picks the new file up");
+  std::filesystem::remove_all(Folder, Ignored);
+}
+
+void TestDebugger() {
+  Fixture F;
+  (void)luna::RegisterTaskLibrary(F.State.Bindings());
+  luna::Debugger Debug = F.State.Debug();
+  Check(Debug.IsValid() && F.State.Statistics().Debugging,
+        "a debugger attaches");
+
+  const char *Calc = "local scale = 10\n"
+                     "local function add(a, b)\n"
+                     "  local sum = a + b\n"
+                     "  return sum * scale\n"
+                     "end\n"
+                     "local total = 0\n"
+                     "for i = 1, 3 do\n"
+                     "  total = total + add(i, 1)\n"
+                     "end\n"
+                     "result = total\n";
+
+  struct Seen {
+    luna::PauseReason Reason = luna::PauseReason::Pause;
+    std::string Chunk;
+    int Line = 0;
+    std::vector<luna::StackFrame> Frames;
+    std::vector<luna::DebugVariable> Locals;
+    std::vector<luna::DebugVariable> Upvalues;
+    std::string Evaluated;
+  };
+  std::vector<Seen> Pauses;
+  std::vector<luna::ResumeAction> Plan;
+  Debug.SetPauseHandler([&](luna::PausedScript &Script) {
+    Seen One;
+    One.Reason = Script.Reason();
+    One.Chunk = Script.Chunk();
+    One.Line = Script.Line();
+    One.Frames = Script.Frames();
+    One.Locals = Script.Locals();
+    One.Upvalues = Script.Upvalues();
+    One.Evaluated = Script.Evaluate("a * 100 + b").ValueOr("error");
+    Pauses.push_back(std::move(One));
+    if (Plan.empty())
+      return luna::ResumeAction::Continue;
+    const luna::ResumeAction Next = Plan.front();
+    Plan.erase(Plan.begin());
+    return Next;
+  });
+
+  const std::uint32_t InAdd = Debug.SetBreakpoint("calc", 3);
+  Check(InAdd != 0, "a breakpoint is set before its chunk loads");
+  Check(F.State.Execute(Calc, "calc").IsSuccess() &&
+            F.State.Get<double>("result").ValueOr(0.0) == 90.0,
+        "a script with a breakpoint runs to the end");
+  Check(Pauses.size() == 3, "the breakpoint pauses once per call");
+  if (!Pauses.empty()) {
+    const Seen &First = Pauses.front();
+    auto Named = [](const std::vector<luna::DebugVariable> &List,
+                    const char *Name) -> const luna::DebugVariable * {
+      for (const luna::DebugVariable &Variable : List) {
+        if (Variable.Name == Name)
+          return &Variable;
+      }
+      return nullptr;
+    };
+    Check(First.Reason == luna::PauseReason::Breakpoint &&
+              First.Chunk == "calc" && First.Line == 3,
+          "a pause reports its reason, chunk and line");
+    Check(First.Frames.size() >= 2 && First.Frames[0].Function == "add" &&
+              First.Frames[0].Line == 3 && First.Frames[0].LineDefined == 2 &&
+              First.Frames[1].Line == 8 && First.Frames[1].Chunk == "calc",
+          "the stack lists the paused function and its caller");
+    const luna::DebugVariable *A = Named(First.Locals, "a");
+    Check(A && A->Value == "1" && A->Type == "number" &&
+              Named(First.Locals, "b"),
+          "the paused frame's locals are read");
+    const luna::DebugVariable *Scale = Named(First.Upvalues, "scale");
+    Check(Scale && Scale->Value == "10", "the paused function's upvalues are read");
+    Check(First.Evaluated == "101" && Pauses[1].Evaluated == "201",
+          "an expression is evaluated in the paused frame");
+  }
+  const std::vector<luna::Breakpoint> Points = Debug.Breakpoints();
+  Check(Points.size() == 1 && Points[0].ResolvedLine == 3 && Points[0].Hits == 3,
+        "a breakpoint reports where it took effect and how often it was hit");
+
+  Debug.RemoveBreakpoint(InAdd);
+  Pauses.clear();
+  Debug.SetBreakpoint("calc", 3, "a == 2");
+  Check(F.State.Execute(Calc, "calc").IsSuccess() && Pauses.size() == 1 &&
+            Pauses[0].Evaluated == "201",
+        "a conditional breakpoint pauses only when its condition holds");
+  Debug.ClearBreakpoints();
+
+  Pauses.clear();
+  Check(F.State.Execute(Calc, "calc").IsSuccess() && Pauses.empty(),
+        "with no breakpoints nothing pauses");
+
+  // Break on the call, step into add, over its first line, out to the caller.
+  Debug.SetBreakpoint("calc", 8);
+  Plan = {luna::ResumeAction::StepIn, luna::ResumeAction::StepOver,
+          luna::ResumeAction::StepOut, luna::ResumeAction::Continue};
+  Check(F.State.Execute(Calc, "calc").IsSuccess() &&
+            F.State.Get<double>("result").ValueOr(0.0) == 90.0,
+        "a stepped script still computes its result");
+  Check(Pauses.size() >= 6, "stepping pauses where asked");
+  if (Pauses.size() >= 6) {
+    Check(Pauses[0].Reason == luna::PauseReason::Breakpoint &&
+              Pauses[0].Line == 8,
+          "the run stops at the breakpoint on the call");
+    Check(Pauses[1].Reason == luna::PauseReason::Step && Pauses[1].Line == 3 &&
+              !Pauses[1].Frames.empty() && Pauses[1].Frames[0].Function == "add",
+          "step in enters the called function");
+    Check(Pauses[2].Reason == luna::PauseReason::Step && Pauses[2].Line == 4,
+          "step over moves to the next line");
+    Check(Pauses[3].Reason == luna::PauseReason::Step && Pauses[3].Line == 8 &&
+              !Pauses[3].Frames.empty() &&
+              Pauses[3].Frames[0].Function != "add",
+          "step out returns to the caller");
+    Check(Pauses[4].Reason == luna::PauseReason::Breakpoint &&
+              Pauses[5].Reason == luna::PauseReason::Breakpoint,
+          "continue runs to the next breakpoint");
+  }
+  Debug.ClearBreakpoints();
+
+  // A breakpoint set after the chunk loaded, and one on a line with no code.
+  Pauses.clear();
+  luna::Chunk Loaded =
+      F.State.Load("local x = 1\n\nx = x + 1\nreturn x", "later");
+  const std::uint32_t Blank = Debug.SetBreakpoint("later", 2);
+  Check(Loaded.Call().IsSuccess() && Pauses.size() == 1 && Pauses[0].Line == 3,
+        "a breakpoint applies to a chunk already loaded, on its next line "
+        "with code");
+  Check(Debug.Breakpoints().size() == 1 &&
+            Debug.Breakpoints()[0].ResolvedLine == 3,
+        "the breakpoint reports the line it moved to");
+  Debug.EnableBreakpoint(Blank, false);
+  Pauses.clear();
+  Check(Loaded.Call().IsSuccess() && Pauses.empty(),
+        "a disabled breakpoint does not pause");
+  Debug.ClearBreakpoints();
+
+  // A pause asked for from another thread stops a busy loop.
+  std::atomic<bool> Stopped{false};
+  luna::PauseReason Why = luna::PauseReason::Breakpoint;
+  std::string Where;
+  Debug.SetPauseHandler([&](luna::PausedScript &Script) {
+    Why = Script.Reason();
+    Where = Script.Chunk();
+    Stopped = true;
+    return luna::ResumeAction::Continue;
+  });
+  F.State.Bindings().Register("stopped", [&Stopped] { return Stopped.load(); });
+  std::thread Asker([&Debug] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    Debug.RequestPause();
+  });
+  const luna::ExecutionResult Spun = F.State.Execute(
+      "local t = os.clock()\n"
+      "while not stopped() and os.clock() - t < 5 do end",
+      "spin");
+  Asker.join();
+  Check(Spun.IsSuccess() && Stopped && Why == luna::PauseReason::Pause &&
+            Where == "spin",
+        "RequestPause from another thread pauses a running loop");
+
+  Debug.Detach();
+  Check(!Debug.IsValid() && !F.State.Statistics().Debugging,
+        "a debugger detaches");
+  Check(F.State.Execute(Calc, "calc").IsSuccess(),
+        "a script runs after the debugger is gone");
+}
+
 int main() {
   // Unbuffered, so the last line printed survives a crash.
   std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -3063,6 +3815,14 @@ int main() {
   TestResultHelpers();
   TestBuilderConveniences();
   TestMethodCalls();
+  TestTypedDefinitions();
+  TestCallStatistics();
+  TestRuntimeStatistics();
+  TestProfiler();
+  TestPromises();
+  TestTaskHandles();
+  TestModuleReload();
+  TestDebugger();
   std::printf("\n%d checks, %d failure%s\n", Cases, Failures,
               Failures == 1 ? "" : "s");
   return Failures == 0 ? 0 : 1;
