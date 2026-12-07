@@ -49,6 +49,14 @@ Each tool is measured twice. Used and then switched off, or attached and idle, i
 | Promise: await, resolve and resume | none | 961 ns | | **961 ns** | 20 µs |
 | `Definitions()`, 240 functions and 100 properties | none | 0.42 ms | | **0.42 ms** | 50 ms |
 
+| Luau call loop, after a budgeted task ended | the same loop in a plain state | 19 ns | 20 ns | **−1 ns** | 3 ns |
+| Luau call loop, in a task with a budget | the same loop in a plain state | 38 ns | 18 ns | **20 ns** | 30 ns |
+| `require` of a loaded module, through a resolver | the same cache lookup written in Luau | 224 ns | 75 ns | **149 ns** | 300 ns |
+| Return a `Handle`, one instance per object | return a borrowed pointer, a new instance each time | 73 ns | 63 ns | **11 ns** | 100 ns |
+| `serialize.encode` + `decode`, 43-field table | none | 9.0 µs | | **9.0 µs** | 50 µs |
+| Pooled lease, run, return | a new state with 100 bindings, run | 17 µs | 318 µs | **−302 µs** | 0 |
+| Global read and write, isolated globals | the same in a plain state | 16 ns | 47 ns | **−31 ns** | 20 ns |
+
 The call loop is a Luau function called two million times, three safepoints per iteration, so it is what the interrupt hook would slow down. The existing workloads above are unchanged by the tools: none of them adds work to a call, a yield or a tick.
 
 With `-DLUNA_ENABLE_LTO=ON`, which lets the compiler inline across luna and Luau, a property read takes 44 ns (6 ns faster than the hand-written Luau), a method call 43 ns (7 ns over it), a `Vector3` add 116 ns, `Delegate::Invoke` 53 ns and `task.spawn` 300 ns. The rest do not change measurably.
@@ -90,7 +98,7 @@ Registering is a one-time cost. 360 registrations take about 0.8 ms, dominated b
 
 ## Reproducing
 
-`LunaBench` prints `pass` or `FAIL` beside each of its 19 gates and a summary line, `N of M gates met`. It exits 0 either way, so a CI step has to read the summary. The gates are generous on purpose: they catch a regression of an order of magnitude, not 5%.
+`LunaBench` prints `pass` or `FAIL` beside each of its 26 gates and a summary line, `N of M gates met`. It exits 0 either way, so a CI step has to read the summary. The gates are generous on purpose: they catch a regression of an order of magnitude, not 5%.
 
 ---
 

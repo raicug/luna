@@ -3743,6 +3743,452 @@ void TestDebugger() {
         "a script runs after the debugger is gone");
 }
 
+void TestTaskBudgets() {
+  std::vector<std::string> Failures;
+  luna::StateOptions Options;
+  Options.OnTaskError = [&Failures](const luna::TaskFailure &Failure) {
+    Failures.push_back(Failure.Error.Message());
+  };
+  luna::State State(Options);
+  (void)luna::RegisterTaskLibrary(State.Bindings());
+
+  luna::TaskBudget PerResume;
+  PerResume.InstructionsPerResume = 1000;
+  luna::TaskHandle Spinner = State.SpawnTask("while true do end", "spin", PerResume);
+  Check(Spinner.Status() == luna::TaskStatus::Failed && Spinner.Error() &&
+            Spinner.Error()->Category() == luna::ErrorCategory::Interrupted &&
+            Spinner.Error()->Message().find("task instruction budget exhausted") !=
+                std::string::npos,
+        "a task over its per-resume instruction budget fails");
+  Check(State.Execute("local x = 0 for i = 1, 100000 do x += 1 end").IsSuccess(),
+        "a script without a budget is not limited by another's");
+
+  luna::TaskBudget Total;
+  Total.Instructions = 3000;
+  luna::TaskHandle Slow = State.SpawnTask(
+      "for i = 1, 100 do for j = 1, 100 do end wait(0) end", "slow", Total);
+  Check(!Slow.IsDone(), "a budgeted task waits like any other");
+  for (int Frame = 0; Frame < 100 && !Slow.IsDone(); ++Frame)
+    State.Tick(0.0);
+  Check(Slow.Status() == luna::TaskStatus::Failed,
+        "a task over its lifetime instruction budget fails, across resumes");
+
+  luna::TaskBudget Memory;
+  Memory.MemoryBytes = 64 * 1024;
+  luna::TaskHandle Hungry = State.SpawnTask(
+      "local t = {} for i = 1, 1e6 do t[i] = {} end", "hungry", Memory);
+  Check(Hungry.Status() == luna::TaskStatus::Failed &&
+            Hungry.Error()->Message().find("task memory budget exhausted") !=
+                std::string::npos,
+        "a task over its memory budget fails");
+
+  luna::TaskBudget Roomy;
+  Roomy.MemoryBytes = 8u << 20;
+  luna::TaskHandle Keeper = State.SpawnTask(
+      "local keep = {} for i = 1, 200 do keep[i] = {i} end wait(10)", "keeper",
+      Roomy);
+  const std::optional<luna::TaskUsage> Used = State.UsageOf(Keeper.Id());
+  Check(Used && Used->MemoryBytes > 200 * 16 && Used->Instructions > 200 &&
+            Used->Resumes == 1,
+        "a budgeted task reports what it has used");
+  Check(!State.UsageOf(State.Spawn("wait(10)")).has_value(),
+        "a task without a budget reports no usage");
+
+  luna::TaskBudget Timed;
+  Timed.TimePerResume = std::chrono::milliseconds(20);
+  const luna::ExecutionResult Long = State.Execute(
+      "local t = os.clock() while os.clock() - t < 5 do end", "long", Timed);
+  Check(Long.IsInterrupted() &&
+            Long.Message().find("task time budget exhausted") != std::string::npos,
+        "Execute with a time budget stops a long resume");
+
+  Failures.clear();
+  luna::TaskBudget Shared;
+  Shared.Instructions = 5000;
+  (void)State.SpawnTask("task.spawn(function() while true do end end)",
+                        "parent", Shared);
+  Check(!Failures.empty() &&
+            Failures[0].find("task instruction budget exhausted") !=
+                std::string::npos,
+        "a task a budgeted script spawns shares its budget");
+  Failures.clear();
+  luna::TaskBudget Alone = Shared;
+  Alone.Inherit = false;
+  (void)State.SpawnTask(
+      "task.spawn(function() local x = 0 for i = 1, 100000 do x += 1 end end)",
+      "parent", Alone);
+  Check(Failures.empty(), "without Inherit a spawned task has no budget");
+
+  const std::uint64_t Later = State.Spawn(
+      "while true do wait(0) local x = 0 for i = 1, 200 do x += 1 end end");
+  luna::TaskBudget Cap;
+  Cap.Instructions = 1000;
+  Check(State.SetTaskBudget(Later, Cap), "a running task takes a budget");
+  for (int Frame = 0; Frame < 50; ++Frame)
+    State.Tick(0.0);
+  Check(!State.Track(Later).IsValid(),
+        "a budget set on a running task stops it once spent");
+  Check(!State.SetTaskBudget(987654, Cap), "an unknown task takes no budget");
+  State.Cancel(Keeper.Id());
+  Check(State.Execute("local x = 0 for i = 1, 1000 do x += i end").IsSuccess(),
+        "scripts run once budgeted tasks are gone");
+}
+
+void TestModuleResolvers() {
+  Fixture F;
+  std::map<std::string, std::string> Sources;
+  Sources["lib/util"] = "return { name = 'util' }";
+  Sources["lib/main"] = "local u = require('./util') return { util = u }";
+  Sources["lib/bad"] = "return require('./nope')";
+  Sources["app"] = "return require('lib/main')";
+  Check(F.State.SetModuleResolver(luna::MapResolver(Sources)).IsSuccess(),
+        "a resolver installs require");
+  Check(F.Run("local m = require('app') assert(m.util.name == 'util')"),
+        "a relative name resolves against the module that asks");
+  Check(F.Run("assert(require('lib/util') == require('lib/./util'))"),
+        "two spellings of one module share it");
+  Check(F.State.LoadedModules() ==
+            std::vector<std::string>{"app", "lib/main", "lib/util"},
+        "modules are cached by key");
+  std::string Error;
+  Check(!F.Run("require('lib/bad')", &Error) &&
+            Error.find("module './nope' was not found from 'lib/bad'") !=
+                std::string::npos,
+        "a name that resolves to nothing names who asked");
+  Check(!F.Run("require('../outside')"), "a name cannot leave the root");
+
+  const std::filesystem::path Folder =
+      std::filesystem::temp_directory_path() / "luna-resolver-test";
+  std::error_code Ignored;
+  std::filesystem::remove_all(Folder, Ignored);
+  std::filesystem::create_directories(Folder / "ui");
+  std::filesystem::create_directories(Folder / "shared");
+  std::ofstream(Folder / "ui" / "init.luau")
+      << "return { button = require('./button') }";
+  std::ofstream(Folder / "ui" / "button.luau") << "return 'button'";
+  std::ofstream(Folder / "shared" / "log.luau") << "return 'log'";
+  std::ofstream(Folder / "main.luau") << "return require('@shared/log')";
+
+  luna::State Files;
+  luna::ModuleWatcher Watcher(Folder);
+  Check(Files.SetModuleResolver(Watcher.Resolver({{"shared", "shared"}}))
+            .IsSuccess(),
+        "a watcher gives a directory resolver");
+  Check(Files.Execute("assert(require('ui').button == 'button')\n"
+                      "assert(require('main') == 'log')")
+            .IsSuccess(),
+        "an init module's relative names resolve in its folder, and aliases "
+        "resolve");
+  std::ofstream(Folder / "ui" / "button.luau") << "return 'new button'";
+  std::filesystem::last_write_time(
+      Folder / "ui" / "button.luau",
+      std::filesystem::last_write_time(Folder / "ui" / "button.luau") +
+          std::chrono::seconds(5));
+  const std::vector<std::string> Changed = Watcher.Changed();
+  Check(Changed == std::vector<std::string>{"ui/button"},
+        "a watcher reports a changed module by key");
+  Check(Files.ReloadModule("ui/button").IsSuccess() &&
+            Files.Execute("assert(require('ui/button') == 'new button')")
+                .IsSuccess(),
+        "a module found by a resolver reloads by key");
+
+  std::map<std::string, std::string> Overrides;
+  Overrides["main"] = "return 'overridden'";
+  luna::State Chained;
+  (void)Chained.SetModuleResolver(luna::ChainResolvers(
+      {luna::MapResolver(Overrides), luna::DirectoryResolver(Folder)}));
+  Check(Chained.Execute("assert(require('main') == 'overridden')\n"
+                        "assert(require('ui/button') == 'new button')")
+            .IsSuccess(),
+        "chained resolvers try each in turn");
+  std::filesystem::remove_all(Folder, Ignored);
+
+  luna::State Throwing;
+  luna::ModuleResolver Broken;
+  Broken.Resolve = [](std::string_view, std::string_view)
+      -> std::optional<std::string> { throw std::runtime_error("offline"); };
+  Broken.Load = [](std::string_view) -> std::optional<std::string> {
+    return std::nullopt;
+  };
+  (void)Throwing.SetModuleResolver(Broken);
+  const luna::ExecutionResult Failed = Throwing.Execute("require('x')");
+  Check(!Failed.IsSuccess() &&
+            Failed.Message().find("offline") != std::string::npos,
+        "a resolver's exception becomes the script's error");
+  Check(!Throwing.SetModuleResolver(luna::ModuleResolver{}).IsSuccess(),
+        "a resolver needs both functions");
+}
+
+struct Widget {
+  double Size = 1.0;
+};
+template <>
+struct luna::detail::RegisteredClassTrait<Widget> : std::true_type {};
+
+struct Gadget {
+  double Value = 0.0;
+};
+template <>
+struct luna::detail::RegisteredClassTrait<Gadget> : std::true_type {};
+
+void TestObjectHandles() {
+  Fixture F;
+  luna::BindingRegistry Registry = F.State.Bindings();
+  luna::ClassBuilder<Widget> Widgets =
+      Registry.RegisterClass<Widget>("Widget", luna::StableTypeKey("oh.Widget"));
+  Widgets.Field("Size", &Widget::Size);
+  Widgets.Commit();
+  luna::ClassBuilder<Point> Points =
+      Registry.RegisterClass<Point>("Point", luna::StableTypeKey("oh.Point"));
+  Points.Field("X", &Point::X).Interned();
+  Points.Commit();
+
+  Widget First;
+  Widget Second;
+  luna::Handle<Widget> FirstHandle(&First);
+  luna::Handle<Widget> SecondHandle(&Second);
+  luna::Handle<Widget> Received;
+  Registry.Register("first", [&FirstHandle] { return FirstHandle; });
+  Registry.Register("second", [&SecondHandle] { return SecondHandle; });
+  Registry.Register("none", [] { return luna::Handle<Widget>(); });
+  Registry.Register("give", [&Received](luna::Handle<Widget> Given) {
+    Received = Given;
+    return Given.IsValid();
+  });
+  Registry.Register("plain", [&First] { return &First; });
+
+  Check(F.Run("assert(first() == first() and first() ~= second())\n"
+              "local seen = {} seen[first()] = true assert(seen[first()])\n"
+              "assert(none() == nil)\n"
+              "kept = first() kept.Size = 3"),
+        "one handle is one instance to a script");
+  Check(First.Size == 3.0, "a handle's instance reaches the object");
+  Check(F.Run("assert(give(first()))") && Received == FirstHandle &&
+            Received.Get() == &First,
+        "a handle a script passes back is the host's handle");
+  std::string Error;
+  Check(!F.Run("give(plain())", &Error) &&
+            Error.find("expected a handle") != std::string::npos,
+        "an instance that is not a handle is refused");
+
+  FirstHandle.Invalidate();
+  Check(!F.Run("local s = kept.Size", &Error) &&
+            Error.find("no longer available") != std::string::npos,
+        "an invalidated handle's instance fails");
+  Check(F.Run("assert(second().Size == 1)") && !FirstHandle.IsValid() &&
+            FirstHandle.Get() == nullptr && SecondHandle.Get() == &Second,
+        "invalidating one handle leaves the others");
+
+  Point Shared{1.0, 2.0};
+  auto Owned = std::make_shared<Point>(Point{4.0, 5.0});
+  Registry.Register("point", [&Shared] { return &Shared; });
+  Registry.Register("owned", [Owned] { return Owned; });
+  Registry.Register("widget", [&Second] { return &Second; });
+  Check(F.Run("assert(point() == point() and owned() == owned())\n"
+              "assert(widget() ~= widget())"),
+        "an interned class gives one instance per object; others do not");
+
+  const std::string Body = F.State.Definitions();
+  Check(Body.find("declare first: () -> Widget") != std::string::npos &&
+            Body.find("declare give: (Widget) -> boolean") != std::string::npos,
+        "a handle is declared as its class");
+}
+
+void TestSerialization() {
+  luna::OwnedValue Value = luna::OwnedValue::Table();
+  Value.Append(luna::OwnedValue(1.0));
+  Value.Append(luna::OwnedValue::Text("two"));
+  Value.Append(luna::OwnedValue(true));
+  Value.SetField("name", luna::OwnedValue::Text("box"));
+  luna::OwnedValue Inner = luna::OwnedValue::Table();
+  Inner.SetField("depth", luna::OwnedValue(2.5));
+  Value.SetField("inner", Inner);
+
+  const luna::Outcome<std::string> Bytes = luna::Serialize(Value);
+  Check(Bytes.IsSuccess() && Bytes.Value().substr(0, 2) == "LS",
+        "a value serializes with a header");
+  const luna::Outcome<luna::OwnedValue> Back = luna::Deserialize(Bytes.Value());
+  Check(Back.IsSuccess() &&
+            luna::ToJson(Back.Value()).Value() == luna::ToJson(Value).Value(),
+        "a value comes back as it was");
+  Check(luna::ToJson(Value).Value() ==
+            R"({"1":1,"2":"two","3":true,"name":"box","inner":{"depth":2.5}})",
+        "a mixed table is a JSON object");
+  Check(!luna::Deserialize("nope").IsSuccess() &&
+            !luna::Deserialize(Bytes.Value().substr(0, 6)).IsSuccess(),
+        "data that is not a value is refused");
+
+  const luna::Outcome<luna::OwnedValue> Parsed =
+      luna::FromJson(R"( {"a": [1, 2, {"b": null}], "s": "x\"yé"} )");
+  Check(Parsed.IsSuccess() &&
+            luna::ToJson(Parsed.Value()).Value() ==
+                "{\"a\":[1,2,[]],\"s\":\"x\\\"y\xc3\xa9\"}",
+        "JSON reads and writes back");
+  Check(!luna::FromJson("{\"a\": }").IsSuccess() &&
+            !luna::FromJson("[1, 2").IsSuccess() &&
+            !luna::FromJson("1 2").IsSuccess(),
+        "malformed JSON is refused");
+  Check(!luna::ToJson(luna::OwnedValue(std::nan(""))).IsSuccess(),
+        "NaN has no JSON form");
+  Check(luna::ToJson(Value, true).Value().find("\n  \"name\": \"box\"") !=
+            std::string::npos,
+        "pretty JSON indents");
+
+  Fixture F;
+  luna::BindingRegistry Registry = F.State.Bindings();
+  luna::ClassBuilder<Gadget> Gadgets =
+      Registry.RegisterClass<Gadget>("Gadget", luna::StableTypeKey("se.Gadget"));
+  Gadgets.Factory("new", [](double Value) {
+    return std::make_shared<Gadget>(Gadget{Value});
+  });
+  Gadgets.Field("Value", &Gadget::Value);
+  Gadgets.Commit();
+  luna::SerializeOptions Options;
+  Options.EncodeInstance = [](const luna::OwnedValue::InstanceRef &Ref)
+      -> std::optional<std::string> {
+    if (Ref.ClassName != "Gadget" || !Ref.Object)
+      return std::nullopt;
+    return std::to_string(static_cast<const Gadget *>(Ref.Object.get())->Value);
+  };
+  Options.DecodeInstance = [](std::string_view ClassName, std::string_view Text)
+      -> std::optional<luna::OwnedValue> {
+    if (ClassName != "Gadget")
+      return std::nullopt;
+    return luna::OwnedValue::Instance<Gadget>(
+        std::make_shared<Gadget>(Gadget{std::stod(std::string(Text))}));
+  };
+  Check(luna::RegisterSerialization(Registry, Options).IsSuccess(),
+        "the serialize library registers");
+  Check(F.Run("local t = {1, 2, nil, 4, x = 'y', [10] = 'ten', [true] = false,\n"
+              "  nested = {a = {b = 1}}}\n"
+              "local u = serialize.decode(serialize.encode(t))\n"
+              "assert(u[1] == 1 and u[2] == 2 and u[4] == 4 and u.x == 'y')\n"
+              "assert(u[10] == 'ten' and u[true] == false and u.nested.a.b == 1)"),
+        "a script's table survives encode and decode, number keys included");
+  Check(F.Run("local s = {} local t = {a = s, b = s}\n"
+              "local u = serialize.decode(serialize.encode(t))\n"
+              "assert(type(u.a) == 'table' and type(u.b) == 'table')"),
+        "a table reached twice is not a cycle");
+  Check(F.Run("local t = {} t.self = t\n"
+              "local ok, e = pcall(serialize.encode, t)\n"
+              "assert(not ok and e:find('contains itself'))"),
+        "a table that contains itself is refused");
+  Check(F.Run("assert(not pcall(serialize.encode, print))"),
+        "a function cannot be encoded");
+  Check(F.Run("local g = serialize.decode(serialize.encode(Gadget.new(5)))\n"
+              "assert(g.Value == 5)"),
+        "an instance round-trips through the options' hooks");
+  Check(F.Run("assert(serialize.tojson({1, 2, 3}) == '[1,2,3]')\n"
+              "local v = serialize.fromjson('{\"k\": [true, false]}')\n"
+              "assert(v.k[1] == true and v.k[2] == false)\n"
+              "assert(not pcall(serialize.decode, 'junk'))"),
+        "scripts read and write JSON");
+}
+
+void TestStatePool() {
+  std::map<std::string, std::string> Sources;
+  Sources["config"] = "return { volume = 1 }";
+  luna::StatePoolOptions Options;
+  Options.Setup = [&Sources](luna::State &State) {
+    State.Bindings().Register("add",
+                              [](double A, double B) { return A + B; });
+    (void)luna::RegisterTaskLibrary(State.Bindings());
+    (void)State.SetModuleResolver(luna::MapResolver(Sources));
+  };
+  int Released = 0;
+  Options.OnRelease = [&Released](luna::State &) { ++Released; };
+  Options.MaxIdle = 1;
+  luna::StatePool Pool(Options);
+
+  {
+    luna::StatePool::Lease First = Pool.Acquire();
+    Check(First && Pool.Created() == 1 && Pool.Leased() == 1,
+          "a lease makes a state");
+    Check(First->Execute("leftover = add(1, 2)\n"
+                         "function helper() return 1 end\n"
+                         "require('config').volume = 9\n"
+                         "task.delay(100, function() end)")
+              .IsSuccess(),
+          "a leased state runs scripts");
+    Check(First->Get<double>("leftover").ValueOr(0.0) == 3.0,
+          "the host reads a lease's globals");
+    Check(!First->Execute("string.extra = 1").IsSuccess(),
+          "a pooled state's libraries are read-only");
+    Check(!First->Bindings().Register("late", [] {}).IsSuccess() &&
+              !First->SetModuleLoader(luna::DirectoryLoader(".")).IsSuccess(),
+          "a pooled state's configuration is locked");
+  }
+  Check(Pool.Idle() == 1 && Pool.Leased() == 0 && Released == 1,
+        "a lease returns its state");
+
+  {
+    luna::StatePool::Lease Again = Pool.Acquire();
+    Check(Pool.Created() == 1, "a returned state is reused");
+    Check(Again->Execute("assert(leftover == nil and helper == nil)\n"
+                         "assert(require('config').volume == 1)\n"
+                         "assert(add(2, 2) == 4)")
+              .IsSuccess(),
+          "a reused state shows nothing of the last lease");
+    const luna::RuntimeStatistics Stats = Again->Statistics();
+    Check(Stats.Tasks == 0 && Stats.Clock == 0.0,
+          "a reused state has no tasks and a fresh clock");
+
+    luna::StatePool::Lease Other = Pool.Acquire();
+    Check(Pool.Created() == 2 && Pool.Leased() == 2,
+          "a second lease at once makes a second state");
+  }
+  Check(Pool.Idle() == 1, "MaxIdle bounds the idle states");
+
+  std::atomic<int> Done{0};
+  std::vector<std::thread> Workers;
+  for (int Worker = 0; Worker < 4; ++Worker)
+    Workers.emplace_back([&Pool, &Done] {
+      for (int Round = 0; Round < 25; ++Round) {
+        luna::StatePool::Lease Lease = Pool.Acquire();
+        if (Lease->Execute("x = (x or 0) + 1 assert(x == 1)").IsSuccess())
+          ++Done;
+      }
+    });
+  for (std::thread &Worker : Workers)
+    Worker.join();
+  Check(Done == 100, "leases work from several threads, each one clean");
+
+  Pool.Prewarm(1);
+  Check(Pool.Idle() >= 1, "Prewarm fills the pool");
+
+  luna::StatePool::Lease Holder;
+  luna::StatePoolOptions Dropping;
+  Dropping.Setup = [&Holder](luna::State &State) {
+    State.Bindings().Register("drop", [&Holder] { Holder.Release(); });
+  };
+  luna::StatePool Small(Dropping);
+  Holder = Small.Acquire();
+  luna::State *Running = Holder.Get();
+  Check(Running->Execute("drop() kept = 1").IsSuccess() && !Holder &&
+            Small.Idle() == 0,
+        "a lease returned from inside its own script is set aside");
+  {
+    luna::StatePool::Lease Next = Small.Acquire();
+    Check(Small.Created() == 1 && Next.Get() == Running &&
+              Next->Execute("assert(kept == nil)").IsSuccess(),
+          "a state set aside is reset and reused once its script returned");
+  }
+
+  luna::StateOptions Isolated;
+  Isolated.IsolateGlobals = true;
+  luna::State Alone(Isolated);
+  Alone.Bindings().Register("reset", [&Alone] { return Alone.Reset(); });
+  Check(Alone.Execute("x = 5 assert(not reset())").IsSuccess() &&
+            Alone.Get<double>("x").ValueOr(0.0) == 5.0,
+        "a state cannot be reset from inside its own script");
+  Check(Alone.Set("y", 2.0).IsSuccess() &&
+            Alone.Execute("assert(y == 2)").IsSuccess(),
+        "the host writes the globals scripts see");
+  Check(Alone.Reset() && !Alone.Get<double>("x").IsSuccess() &&
+            Alone.Execute("assert(x == nil and reset ~= nil)").IsSuccess(),
+        "Reset drops script globals and keeps the bindings");
+}
+
 int main() {
   // Unbuffered, so the last line printed survives a crash.
   std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -3823,6 +4269,11 @@ int main() {
   TestTaskHandles();
   TestModuleReload();
   TestDebugger();
+  TestTaskBudgets();
+  TestModuleResolvers();
+  TestObjectHandles();
+  TestSerialization();
+  TestStatePool();
   std::printf("\n%d checks, %d failure%s\n", Cases, Failures,
               Failures == 1 ? "" : "s");
   return Failures == 0 ? 0 : 1;

@@ -252,4 +252,4 @@ Making a task and compiling its source can run out of memory when a limit is set
 
 ---
 
-[← Previous: Classes and userdata](classes-and-userdata.md) · [Documentation index](README.md) · [Next: Async tasks and promises →](async.md)
+[← Previous: Object handles](object-handles.md) · [Documentation index](README.md) · [Next: Async tasks and promises →](async.md)

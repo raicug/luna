@@ -198,6 +198,92 @@ bool StoreSharedPointer(lua_State *L, int Index, TypeId ClassId,
   return true;
 }
 
+namespace {
+// Pushes the instance kept under Key in the weak table at Ref, if there is one.
+bool PushInterned(lua_State *L, int Ref, const void *Key) {
+  if (Ref == LUA_NOREF)
+    return false;
+  lua_rawgeti(L, LUA_REGISTRYINDEX, Ref);
+  lua_pushlightuserdata(L, const_cast<void *>(Key));
+  lua_rawget(L, -2);
+  lua_remove(L, -2);
+  if (lua_type(L, -1) == LUA_TUSERDATA) {
+    const auto *Instance = static_cast<const Object *>(lua_touserdata(L, -1));
+    if (Instance && Instance->Magic == kObjectMagic)
+      return true;
+  }
+  lua_pop(L, 1);
+  return false;
+}
+
+// Keeps the instance on top of the stack under Key.
+void RememberInterned(lua_State *L, int &Ref, const void *Key) {
+  if (Ref == LUA_NOREF) {
+    lua_createtable(L, 0, 8);
+    lua_createtable(L, 0, 1);
+    lua_pushstring(L, "v");
+    lua_setfield(L, -2, "__mode");
+    lua_setmetatable(L, -2);
+    Ref = PinTop(L);
+  }
+  lua_rawgeti(L, LUA_REGISTRYINDEX, Ref);
+  lua_pushlightuserdata(L, const_cast<void *>(Key));
+  lua_pushvalue(L, -3);
+  lua_rawset(L, -3);
+  lua_pop(L, 1);
+}
+
+constexpr std::uint8_t kHandleInstance = 1;
+} // namespace
+
+bool PushHandleInstance(lua_State *L, const void *TypeToken, void *Subject,
+                        const std::shared_ptr<LifetimeHandle::Control> &Control) {
+  if (!Subject || !Control)
+    return false;
+  const ClassInfo *Info = ClassForToken(L, TypeToken);
+  Runtime *R = RuntimeFromLua(L);
+  if (!Info || !R)
+    return false;
+  if (PushInterned(L, R->HandlesRef, Control.get()))
+    return true;
+  Object *Instance = NewObject(L, *Info, ObjectTag::Borrowed);
+  Instance->Pointer = Subject;
+  Instance->Control = Control.get();
+  // The instance keeps the control block alive, and marks itself a handle's.
+  Instance->Shared = Control;
+  Instance->Padding[0] = kHandleInstance;
+  RememberInterned(L, R->HandlesRef, Control.get());
+  return true;
+}
+
+bool ReadHandleInstance(lua_State *L, int Index, TypeId ClassId, void **Subject,
+                        std::shared_ptr<LifetimeHandle::Control> &Control,
+                        std::string &Why) {
+  if (lua_type(L, Index) != LUA_TUSERDATA) {
+    Why = std::string("expected a handle, got ") + LuaTypeName(L, Index);
+    return false;
+  }
+  auto *Instance = static_cast<Object *>(lua_touserdata(L, Index));
+  if (!Instance || Instance->Magic != kObjectMagic ||
+      Instance->Padding[0] != kHandleInstance) {
+    Why = "expected a handle, got an instance that is not one";
+    return false;
+  }
+  void *Pointer = Instance->Pointer;
+  Model *World = ModelFromLua(L);
+  if (ClassId == NoType || !World ||
+      !World->RebaseTo(Instance->ClassId, ClassId, Pointer)) {
+    Why = "expected ";
+    Why += ClassId == NoType ? "a registered class" : NameOfClass(L, ClassId);
+    Why += ", got ";
+    Why += NameOfClass(L, Instance->ClassId);
+    return false;
+  }
+  *Subject = Pointer;
+  Control = std::static_pointer_cast<LifetimeHandle::Control>(Instance->Shared);
+  return true;
+}
+
 bool PushBorrowedInstance(lua_State *L, const void *TypeToken, void *Subject,
                           const void *LifetimeControl) {
   if (!Subject)
@@ -205,6 +291,8 @@ bool PushBorrowedInstance(lua_State *L, const void *TypeToken, void *Subject,
   const ClassInfo *Info = ClassForToken(L, TypeToken);
   if (!Info)
     return false;
+  if (Info->Interned && PushInterned(L, Info->InternRef, Subject))
+    return true;
 
   // A pointer that arrives with no handle of its own takes its class's, if the
   // class was registered with one.
@@ -215,6 +303,8 @@ bool PushBorrowedInstance(lua_State *L, const void *TypeToken, void *Subject,
   Object *Instance = NewObject(L, *Info, ObjectTag::Borrowed);
   Instance->Pointer = Subject;
   Instance->Control = Control;
+  if (Info->Interned)
+    RememberInterned(L, Info->InternRef, Subject);
   return true;
 }
 
@@ -226,11 +316,16 @@ bool PushSharedInstance(lua_State *L, const void *TypeToken,
   if (!Info)
     return false;
 
+  if (Info->Interned && PushInterned(L, Info->InternRef, Subject.get()))
+    return true;
+
   // Subject stays with this frame until the userdata exists, so a failed
   // allocation (which throws) still releases it.
   Object *Instance = NewObject(L, *Info, ObjectTag::Shared);
   Instance->Pointer = Subject.get();
   Instance->Shared = std::move(Subject);
+  if (Info->Interned)
+    RememberInterned(L, Info->InternRef, Instance->Pointer);
   return true;
 }
 

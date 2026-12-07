@@ -55,10 +55,12 @@ It resolves names exactly as `DirectoryLoader` does. Loading a module again, a r
 
 Any other source of modules can do the same: keep its own record of versions and call `ReloadModule` for the names that changed.
 
+With a [module resolver](module-resolvers.md), modules go by their keys: `ReloadModule`, `UnloadModule`, `LoadedModules` and `Changed()` all use them. `ModuleWatcher::Resolver()` gives a `DirectoryResolver` the watcher records.
+
 ## Costs
 
 None until used. `require` of a loaded module is a cache read either way; the benchmark gate "require of a loaded module" holds it to the cost of the same lookup written in Luau.
 
 ---
 
-[← Previous: Async tasks and promises](async.md) · [Documentation index](README.md) · [Next: Signals and delegates →](signals-and-delegates.md)
+[← Previous: Async tasks and promises](async.md) · [Documentation index](README.md) · [Next: Module resolvers →](module-resolvers.md)

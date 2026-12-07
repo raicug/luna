@@ -163,6 +163,8 @@ After `Invalidate()`, a script that kept the instance gets `the instance is no l
 
 A `T &` return is borrowed too: the script gets the host's object, and a write reaches it. (A reference return used to be copied; it is not any more.)
 
+To revoke one borrowed object rather than a whole class, or to give a script one instance per object, see [Object handles](object-handles.md).
+
 ## Inheritance
 
 ```cpp
@@ -206,4 +208,4 @@ Reading a member a class does not have gives `nil`. With `StateOptions::StrictMe
 
 ---
 
-[← Previous: Namespaces, constants and enums](namespaces-constants-and-enums.md) · [Documentation index](README.md) · [Next: Tasks and scheduling →](tasks-and-scheduling.md)
+[← Previous: Namespaces, constants and enums](namespaces-constants-and-enums.md) · [Documentation index](README.md) · [Next: Object handles →](object-handles.md)

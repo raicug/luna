@@ -21,6 +21,7 @@ struct StateOptions {
   bool StripUnsafeLibs = false;          // remove io, package and debug
   bool StrictMembers = false;            // unknown member reads raise an error
   bool Sandbox = false;                  // lock the globals, keep registration
+  bool IsolateGlobals = false;           // script globals in a table of their own
   std::function<void(const TaskFailure &)> OnTaskError;
 };
 ```
@@ -32,6 +33,7 @@ struct StateOptions {
 | `StripUnsafeLibs` | Sets `io`, `package` and `debug` to `nil`. `os` stays: Luau's `os` is only `clock`, `time`, `date` and `difftime`. |
 | `StrictMembers` | Reading a member a class does not have raises `X is not a valid member of Y`, instead of returning `nil`. |
 | `Sandbox` | Sandboxes the state from the start, and keeps registering possible: each commit unlocks what it writes and locks everything again. See [Sandboxing](#sandboxing). |
+| `IsolateGlobals` | Globals scripts set go to a table of their own, which `Reset()` replaces. See [State pooling](state-pooling.md). |
 | `OnTaskError` | Receives failures from tasks nobody is waiting on. See [Tasks and scheduling](tasks-and-scheduling.md#failures-in-background-tasks). |
 
 `state.Options()` returns the options a state was made with, and `state.MemoryUsed()` the bytes the VM currently holds.
@@ -123,4 +125,4 @@ Starting a task from inside a task is safe. The scheduler saves and restores its
 
 ---
 
-[← Previous: Getting started](getting-started.md) · [Documentation index](README.md) · [Next: Registering functions →](registering-functions.md)
+[← Previous: Getting started](getting-started.md) · [Documentation index](README.md) · [Next: State pooling →](state-pooling.md)

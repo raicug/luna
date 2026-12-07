@@ -353,6 +353,8 @@ void LinkBatch(Runtime &R, Batch &Pending, std::string &Error) {
       World.RememberLifetimeSet(*Info);
       Info->Lifetime = Entry.Lifetime;
     }
+    if (Entry.Interned)
+      Info->Interned = true;
 
     if (!Entry.BaseName.empty()) {
       ClassInfo *Base = World.FindOrNull(Entry.BaseName);
@@ -1067,6 +1069,9 @@ RegistrationResult BindingRegistry::CommitBatch(detail::Batch &&Pending) {
   if (!Life_->Alive.load(std::memory_order_acquire))
     return RegistrationResult(
         ErrorDiagnostic(ErrorCategory::Registration, "the state is gone"));
+  if (Runtime_->ConfigurationLocked)
+    return RegistrationResult(ErrorDiagnostic(
+        ErrorCategory::Registration, "the state's bindings are locked"));
   return detail::Commit(*Runtime_, std::move(Pending));
 }
 

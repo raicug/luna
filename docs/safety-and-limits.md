@@ -43,6 +43,8 @@ The budget is the same hook counting safepoints. A script that uses them all sto
 
 It is off by default (`0`). There is no single-stepping, so arming it costs one counter decrement per safepoint.
 
+To limit one script rather than the whole state, give it a `TaskBudget`; see [Resource budgets](resource-budgets.md).
+
 ## The memory limit
 
 ```cpp
@@ -119,4 +121,4 @@ options.StrictMembers = true;
 
 ---
 
-[← Previous: Signals and delegates](signals-and-delegates.md) · [Documentation index](README.md) · [Next: Errors and results →](errors-and-results.md)
+[← Previous: Signals and delegates](signals-and-delegates.md) · [Documentation index](README.md) · [Next: Resource budgets →](resource-budgets.md)

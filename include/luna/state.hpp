@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -120,6 +121,12 @@ struct StateOptions {
   // that replaced a global (an added overload) keeps the old value.
   bool Sandbox = false;
 
+  // Globals a script sets go to a table of their own, which reads through to
+  // the real globals, instead of into the globals the host registered in.
+  // Reset() starts a fresh one, so scripts after it see none of them. A Chunk
+  // loaded before a Reset keeps the table it was loaded with.
+  bool IsolateGlobals = false;
+
   // Called on the thread that is pumping the scheduler. It may call back into
   // the State; an exception it throws is swallowed.
   std::function<void(const TaskFailure &)> OnTaskError;
@@ -137,6 +144,40 @@ using ModuleLoader =
 // segment finds nothing, so a script cannot read outside Root.
 [[nodiscard]] ModuleLoader DirectoryLoader(std::filesystem::path Root);
 
+// Turns what a script passes to require into a module, in two steps. Resolve
+// maps the name, asked from the chunk named From (the requiring module's key,
+// or a script's chunk name), to the module's key: its canonical name, which
+// the cache, ReloadModule and errors use, and which becomes the module's chunk
+// name. Load gives a key's source. Each returns nothing when there is no such
+// module; an exception either throws becomes the script's error.
+struct ModuleResolver {
+  std::function<std::optional<std::string>(std::string_view Name,
+                                           std::string_view From)>
+      Resolve;
+  std::function<std::optional<std::string>(std::string_view Key)> Load;
+};
+
+// Modules under Root, with paths a script writes the way Luau's require does:
+//   "./sibling", "../parent/thing"  relative to the requiring module
+//                                   (a module from init.luau is its folder)
+//   "@name/rest"                    under Aliases[name], a path in Root
+//   "ui/menu"                       under Root
+// A key is the module's path under Root without its extension, and it names
+// Root/<key>.luau, Root/<key>.lua or Root/<key>/init.luau. No name reaches
+// outside Root.
+[[nodiscard]] ModuleResolver
+DirectoryResolver(std::filesystem::path Root,
+                  std::map<std::string, std::string> Aliases = {});
+
+// Modules held in memory, by key, with names resolved as DirectoryResolver
+// does.
+[[nodiscard]] ModuleResolver
+MapResolver(std::map<std::string, std::string> Sources);
+
+// Asks each resolver in turn; the first that resolves a name wins, and a key
+// loads from the first that has it.
+[[nodiscard]] ModuleResolver ChainResolvers(std::vector<ModuleResolver> Chain);
+
 // A DirectoryLoader that remembers which file each module came from, so the
 // host can ask which modules changed on disk and reload them:
 //
@@ -148,6 +189,9 @@ class ModuleWatcher {
 public:
   explicit ModuleWatcher(std::filesystem::path Root);
   [[nodiscard]] ModuleLoader Loader() const;
+  // A DirectoryResolver over the same folder, for SetModuleResolver.
+  [[nodiscard]] ModuleResolver
+  Resolver(std::map<std::string, std::string> Aliases = {}) const;
   // Modules loaded through Loader() whose file has been written since, in name
   // order. Loading a module again (a reload) records the new time.
   [[nodiscard]] std::vector<std::string> Changed() const;
@@ -163,6 +207,33 @@ enum class ReloadMode : std::uint8_t {
   Patch,
   // Later requires return the new value; code holding the old one keeps it.
   Replace,
+};
+
+// Limits for one script: the task it runs as and, with Inherit, every task it
+// starts. A limit of 0 is none. A task that goes over one fails with
+// ErrorCategory::Interrupted and a message naming the budget.
+struct TaskBudget {
+  // Safepoints (loop iterations and calls) per resume, and over the task's
+  // life.
+  std::uint64_t InstructionsPerResume = 0;
+  std::uint64_t Instructions = 0;
+  // Bytes allocated while the task runs and still alive. Checked at
+  // safepoints, so StateOptions::MemoryLimitBytes stays the hard ceiling.
+  std::size_t MemoryBytes = 0;
+  // Wall time per resume.
+  std::chrono::microseconds TimePerResume{0};
+  // Tasks the script starts (task.spawn, coroutines it makes) share this
+  // budget.
+  bool Inherit = true;
+};
+
+// What a budgeted task has used. Instructions and Time cover every task
+// sharing the budget.
+struct TaskUsage {
+  std::uint64_t Instructions = 0;
+  std::size_t MemoryBytes = 0;
+  std::uint64_t Resumes = 0;
+  std::chrono::nanoseconds Time{0};
 };
 
 enum class TaskStatus : std::uint8_t {
@@ -238,10 +309,13 @@ public:
   [[nodiscard]] ExecutionResult Call(const ValuePack &Arguments) const;
   // Like Call, and the handle reports how the run ends and what it returned.
   [[nodiscard]] TaskHandle Start(const ValuePack &Arguments = ValuePack()) const;
+  [[nodiscard]] TaskHandle Start(const ValuePack &Arguments,
+                                 const TaskBudget &Budget) const;
 
 private:
   ExecutionResult Run(const ValuePack &Arguments,
-                      const std::shared_ptr<detail::TaskRecord> &Record) const;
+                      const std::shared_ptr<detail::TaskRecord> &Record,
+                      const TaskBudget *Budget = nullptr) const;
   std::shared_ptr<detail::ChunkState> Data;
   friend class State;
   friend bool detail::PushChunkFunction(lua_State *, const Chunk &);
@@ -282,9 +356,22 @@ public:
   // Locks the globals against scripts. Register everything first: a commit
   // after this is refused. StateOptions::Sandbox locks them without that limit.
   void Sandbox();
+  // Puts the state back as it was once its bindings were registered: every
+  // task cancelled, posted wakes dropped, the module cache cleared, the clock
+  // at 0, call statistics zeroed, the profiler stopped and the debugger
+  // detached, then a full collection. With IsolateGlobals, the globals scripts
+  // set are gone too; without it they stay. False, and nothing done, while a
+  // script is running.
+  bool Reset();
+  // Refuses every later commit, SetModuleLoader and SetModuleResolver, so the
+  // bindings stay what they are. A StatePool locks its states.
+  void LockConfiguration() noexcept;
   // Name is what errors and tracebacks call the chunk ("luna" when empty).
   [[nodiscard]] ExecutionResult Execute(std::string_view Source,
                                         std::string_view Name = "");
+  [[nodiscard]] ExecutionResult Execute(std::string_view Source,
+                                        std::string_view Name,
+                                        const TaskBudget &Budget);
   // Reads the file and runs it like Execute, named by its path.
   [[nodiscard]] ExecutionResult ExecuteFile(const std::filesystem::path &Path);
   // Installs the global require. Each module runs once, in the task of the
@@ -293,6 +380,10 @@ public:
   // a module that requires itself, directly or not, is an error. Calling this
   // again replaces the loader and keeps the modules already loaded.
   RegistrationResult SetModuleLoader(ModuleLoader Loader);
+  // Installs require like SetModuleLoader, with names resolved to keys first,
+  // so "./util" from two modules can be two modules, and two spellings of one
+  // module share its cache entry. Replaces a loader set before.
+  RegistrationResult SetModuleResolver(ModuleResolver Resolver);
   // Runs a loaded module's body again, through the loader, and updates what
   // require returns; see ReloadMode for what happens to the old value. Driven
   // like Execute: a body that waits advances the clock. On failure the module
@@ -319,6 +410,15 @@ public:
   // A source that does not compile gives a handle that has Failed.
   [[nodiscard]] TaskHandle SpawnTask(std::string_view Source,
                                      std::string_view Name = "");
+  [[nodiscard]] TaskHandle SpawnTask(std::string_view Source,
+                                     std::string_view Name,
+                                     const TaskBudget &Budget);
+  // Gives a running task a budget, from its next resume. False when no such
+  // task is alive, or every memory category is taken (a memory budget needs
+  // one of Luau's 255).
+  bool SetTaskBudget(std::uint64_t Handle, const TaskBudget &Budget);
+  // What a budgeted task has used; nothing for a task without a budget.
+  [[nodiscard]] std::optional<TaskUsage> UsageOf(std::uint64_t Handle) const;
   // A handle for a task that is already running, whichever way it started
   // (Spawn, Delegate::Defer, task.spawn). Invalid when no such task is alive.
   [[nodiscard]] TaskHandle Track(std::uint64_t Handle);
@@ -379,7 +479,11 @@ public:
 
 private:
   std::uint64_t SpawnWith(std::string_view Source, std::string_view Name,
-                          const std::shared_ptr<detail::TaskRecord> &Record);
+                          const std::shared_ptr<detail::TaskRecord> &Record,
+                          const TaskBudget *Budget = nullptr);
+  ExecutionResult ExecuteWith(std::string_view Source, std::string_view Name,
+                              const TaskBudget *Budget);
+  RegistrationResult InstallRequire();
   friend class BindingRegistry;
   friend class Chunk;
   friend struct detail::Runtime;

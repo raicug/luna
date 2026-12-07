@@ -37,6 +37,9 @@ void Model::Release() noexcept {
     if (Entry.MethodAnchorsRef != LUA_NOREF)
       luna::detail::Unpin(L, Entry.MethodAnchorsRef);
     Entry.MethodAnchorsRef = LUA_NOREF;
+    if (Entry.InternRef != LUA_NOREF)
+      luna::detail::Unpin(L, Entry.InternRef);
+    Entry.InternRef = LUA_NOREF;
     Entry.Methods.clear();
     Entry.MetatableRef = LUA_NOREF;
     Entry.MembersRef = LUA_NOREF;
@@ -575,7 +578,7 @@ void Model::Rollback(const Checkpoint &Before) {
     if (L) {
       for (const int Ref :
            {Doomed.MetatableRef, Doomed.MembersRef, Doomed.SettersRef,
-            Doomed.PublicRef, Doomed.MethodAnchorsRef}) {
+            Doomed.PublicRef, Doomed.MethodAnchorsRef, Doomed.InternRef}) {
         if (Ref != LUA_NOREF)
           luna::detail::Unpin(L, Ref);
       }

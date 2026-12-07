@@ -2,6 +2,8 @@
 
 #include "runtime.hpp"
 
+#include <luna/debug.hpp>
+
 #include <lua.h>
 #include <luacode.h>
 #include <lualib.h>
@@ -23,6 +25,8 @@
 namespace luna {
 namespace {
 constexpr const char *kChunkName = "=luna";
+constexpr const char *kNoCategory =
+    "a memory budget needs a memory category, and all 255 are taken";
 }
 
 namespace detail {
@@ -61,6 +65,13 @@ void InterruptHook(lua_State *L, int Gc) {
     R->BudgetTripped = true;
     R->RequestStop("instruction budget exhausted");
     Stop = true;
+  }
+  if (!Stop && R->ActiveBudget) {
+    if (const char *Spent = BudgetExceeded(*R, L)) {
+      R->BudgetTripped = true;
+      R->RequestStop(Spent);
+      Stop = true;
+    }
   }
 
   if (!Stop) {
@@ -280,6 +291,10 @@ Task *Adopt(Runtime &R, lua_State *L) {
   Entry.ThreadRef = luna::detail::PinTop(R.L);
   Entry.Id = R.NextId++;
   Entry.Adopted = true;
+  // A coroutine a budgeted script made counts against the script's budget.
+  if (R.ActiveBudget && R.ActiveBudget->Limits.Inherit && R.HasRunning &&
+      R.RunningIndex < R.Tasks.size())
+    AttachBudget(R, Entry, R.Tasks[R.RunningIndex].Budget);
   return &R.Tasks[AddTask(R, std::move(Entry))];
 }
 
@@ -370,6 +385,8 @@ State::State(StateOptions Options)
   // state that never asks to be stopped pays nothing at its safepoints.
   if (Options.InstructionBudget != 0)
     Callbacks->interrupt = &detail::InterruptHook;
+  if (Options.IsolateGlobals)
+    detail::MakeScriptEnvironment(*Core);
 }
 
 std::size_t State::MemoryUsed() const noexcept {
@@ -447,6 +464,14 @@ int ResumeTask(detail::Runtime &R, std::size_t Index, int Arguments = 0) {
   const std::size_t OuterIndex = R.RunningIndex;
   const std::uint64_t OuterSteps = R.Steps;
   const bool OuterTripped = R.BudgetTripped;
+  detail::BudgetState *OuterBudget = R.ActiveBudget;
+  detail::BudgetState *Budget = R.Tasks[Index].Budget.get();
+  R.ActiveBudget = Budget;
+  if (Budget) {
+    Budget->UsedThisResume = 0;
+    ++Budget->Resumes;
+    Budget->ResumedAt = std::chrono::steady_clock::now();
+  }
 
   R.Steps = R.Settings.InstructionBudget;
   R.BudgetTripped = false;
@@ -479,6 +504,9 @@ int ResumeTask(detail::Runtime &R, std::size_t Index, int Arguments = 0) {
   if (Status == LUA_BREAK)
     Status = detail::ResumeAfterBreak(R, Co);
   R.Tasks[Index].Running = false;
+  if (Budget)
+    Budget->Time += std::chrono::steady_clock::now() - Budget->ResumedAt;
+  R.ActiveBudget = OuterBudget;
 
   const bool StoppedMidRun = R.Stop.load(std::memory_order_acquire);
   R.LastInterrupted = StoppedMidRun && Status != 0;
@@ -551,6 +579,11 @@ void ReleaseTask(detail::Runtime &R, std::size_t Index) {
     detail::DropRecord(R, Index);
   if (R.Debug)
     detail::DebugForget(R, Entry.Co);
+  if (Entry.Budget) {
+    Entry.Budget.reset();
+    if (--R.BudgetedTasks == 0)
+      detail::DisarmInterruptIfIdle(R);
+  }
 }
 
 // Runs every live task that is due, in list order, and recomputes NextDue on
@@ -687,6 +720,10 @@ std::uint64_t StartTaskWith(lua_State *VM, StartMode Mode, double Delay,
   Entry.Id = R.NextId++;
   Entry.Due = R.Clock + (Mode == StartMode::After && Delay > 0.0 ? Delay : 0.0);
   Entry.StartArgs = Count;
+  // task.spawn from a budgeted script: the new task shares the budget.
+  if (R.ActiveBudget && R.ActiveBudget->Limits.Inherit && R.HasRunning &&
+      R.RunningIndex < R.Tasks.size())
+    AttachBudget(R, Entry, R.Tasks[R.RunningIndex].Budget);
   const std::uint64_t Id = Entry.Id;
   const std::size_t Index = AddTask(R, std::move(Entry));
   if (Mode == StartMode::Now) {
@@ -702,6 +739,17 @@ std::uint64_t StartTaskWith(lua_State *VM, StartMode Mode, double Delay,
 } // namespace detail
 
 ExecutionResult State::Execute(std::string_view Source, std::string_view Name) {
+  return ExecuteWith(Source, Name, nullptr);
+}
+
+ExecutionResult State::Execute(std::string_view Source, std::string_view Name,
+                               const TaskBudget &Budget) {
+  return ExecuteWith(Source, Name, &Budget);
+}
+
+ExecutionResult State::ExecuteWith(std::string_view Source,
+                                   std::string_view Name,
+                                   const TaskBudget *Budget) {
   if (!IsReady())
     return ExecutionResult(
         ErrorDiagnostic(ErrorCategory::Runtime, "the state is not ready"));
@@ -725,6 +773,7 @@ ExecutionResult State::Execute(std::string_view Source, std::string_view Name) {
           [&] {
             Co = lua_newthread(R.L);
             ThreadRef = luna::detail::PinTop(R.L);
+            detail::PrepareScriptThread(R, Co);
             Compiled = detail::CompileInto(Co, Source, Name, Error);
           },
           Fault)) {
@@ -737,12 +786,20 @@ ExecutionResult State::Execute(std::string_view Source, std::string_view Name) {
     return ExecutionResult(
         detail::Diagnose(ErrorCategory::Compile, std::move(Error)));
   }
+  std::shared_ptr<detail::BudgetState> Limits;
+  if (Budget && !(Limits = detail::MakeBudget(R, *Budget))) {
+    luna::detail::Unpin(R.L, ThreadRef);
+    return ExecutionResult(
+        ErrorDiagnostic(ErrorCategory::Runtime, kNoCategory));
+  }
 
   detail::Task Entry;
   Entry.Co = Co;
   Entry.ThreadRef = ThreadRef;
   Entry.Id = R.NextId++;
   Entry.Due = R.Clock;
+  if (Limits)
+    detail::AttachBudget(R, Entry, std::move(Limits));
   const std::size_t Index = detail::AddTask(R, std::move(Entry));
   return DriveToEnd(R, Index);
 }
@@ -779,7 +836,12 @@ std::string JoinPath(const std::vector<std::string> &Parts,
 // path's own last segment may be nil.
 void WalkTo(lua_State *L, const std::vector<std::string> &Parts,
             std::size_t Count) {
-  lua_pushvalue(L, LUA_GLOBALSINDEX);
+  // With isolated globals, the host reads and writes what scripts see.
+  const Runtime *R = RuntimeFromLua(L);
+  if (R && R->EnvRef != LUA_NOREF)
+    lua_rawgeti(L, LUA_REGISTRYINDEX, R->EnvRef);
+  else
+    lua_pushvalue(L, LUA_GLOBALSINDEX);
   for (std::size_t Index = 0; Index < Count; ++Index) {
     lua_getfield(L, -1, Parts[Index].c_str());
     lua_remove(L, -2);
@@ -915,9 +977,11 @@ namespace {
 // requiring task and may wait. The host side only finds and compiles source.
 constexpr const char *kRequireSource = R"(
 local load, pause, pcall, error, type, typeof, pack, running, next, rawget,
-  rawset, getmetatable, setmetatable, isfrozen, freeze, cache = ...
-local loading = {}
-local function require(name)
+  rawset, getmetatable, setmetatable, isfrozen, freeze, cache, loading,
+  resolve = ...
+-- level is how far up the script that asked is, when another function of
+-- this chunk calls require on its behalf.
+local function require(name, level)
   if type(name) ~= "string" then
     error("require expects a module name, got " .. typeof(name), 2)
   end
@@ -925,10 +989,11 @@ local function require(name)
   if found ~= nil then
     return found
   end
+  level = (level or 1) + 1
   local current = running()
   while loading[name] ~= nil do
     if loading[name] == current then
-      error("module '" .. name .. "' requires itself", 2)
+      error("module '" .. name .. "' requires itself", level)
     end
     -- Another task is running this module's body; wait for it to finish.
     pause()
@@ -945,10 +1010,18 @@ local function require(name)
     error(result[2], 0)
   end
   if result.n ~= 2 or result[2] == nil then
-    error("module '" .. name .. "' must return exactly one value", 2)
+    error("module '" .. name .. "' must return exactly one value", level)
   end
   cache[name] = result[2]
   return result[2]
+end
+
+-- require with a resolver: the name becomes a key first.
+local function resolving(name)
+  if type(name) ~= "string" then
+    error("require expects a module name, got " .. typeof(name), 2)
+  end
+  return require(resolve(name), 2)
 end
 
 -- Runs a loaded module's body again. With patch, a module that returned a
@@ -992,10 +1065,53 @@ local function reload(name, patch)
   return true
 end
 
-return require, reload
+return require, reload, resolving
 )";
 
 // load(name): the module's compiled body, or an error naming why there is none.
+// resolve(name): the key of the module name refers to, asked from the chunk
+// that called require.
+int ResolveModule(lua_State *L) {
+  size_t Length = 0;
+  const char *Text = luaL_checklstring(L, 1, &Length);
+  const std::string_view Name(Text, Length);
+  Runtime *R = RuntimeFromLua(L);
+  // Level 0 is this function and 1 is require; 2 called require.
+  lua_Debug Caller;
+  std::string From;
+  if (lua_getinfo(L, 2, "s", &Caller) && Caller.what &&
+      Caller.what[0] != 'C')
+    From = Caller.short_src;
+  std::string Asked = From;
+  Asked += '\0';
+  Asked.append(Name.data(), Name.size());
+  if (R) {
+    const auto Known = R->ResolvedKeys.find(Asked);
+    if (Known != R->ResolvedKeys.end()) {
+      lua_pushlstring(L, Known->second.data(), Known->second.size());
+      return 1;
+    }
+  }
+  std::optional<std::string> Key;
+  std::string Error;
+  try {
+    if (R && R->Resolve)
+      Key = R->Resolve(Name, From);
+  } catch (const std::exception &Thrown) {
+    Error = "cannot resolve module '" + std::string(Name) + "': " + Thrown.what();
+  }
+  if (Error.empty() && !Key)
+    Error = "module '" + std::string(Name) + "' was not found" +
+            (From.empty() ? std::string() : " from '" + From + "'");
+  if (!Error.empty()) {
+    luaL_error(L, "%s", Error.c_str());
+    return 0;
+  }
+  lua_pushlstring(L, Key->data(), Key->size());
+  R->ResolvedKeys.emplace(std::move(Asked), std::move(*Key));
+  return 1;
+}
+
 int LoadModule(lua_State *L) {
   size_t Length = 0;
   const char *Text = luaL_checklstring(L, 1, &Length);
@@ -1083,11 +1199,53 @@ RegistrationResult State::SetModuleLoader(ModuleLoader Loader) {
   if (!IsReady())
     return RegistrationResult(
         ErrorDiagnostic(ErrorCategory::Registration, "the state is not ready"));
-
   detail::Runtime &R = *Core;
+  if (R.ConfigurationLocked)
+    return RegistrationResult(ErrorDiagnostic(
+        ErrorCategory::Registration, "the module loader is locked"));
   R.Modules = std::move(Loader);
-  if (R.RequireInstalled)
+  R.Resolve = nullptr;
+  R.ResolvedKeys.clear();
+  return InstallRequire();
+}
+
+RegistrationResult State::SetModuleResolver(ModuleResolver Resolver) {
+  if (!IsReady())
+    return RegistrationResult(
+        ErrorDiagnostic(ErrorCategory::Registration, "the state is not ready"));
+  detail::Runtime &R = *Core;
+  if (R.ConfigurationLocked)
+    return RegistrationResult(ErrorDiagnostic(
+        ErrorCategory::Registration, "the module loader is locked"));
+  if (!Resolver.Resolve || !Resolver.Load)
+    return RegistrationResult(ErrorDiagnostic(
+        ErrorCategory::Registration,
+        "a module resolver needs both Resolve and Load"));
+  R.Modules = std::move(Resolver.Load);
+  R.Resolve = std::move(Resolver.Resolve);
+  R.ResolvedKeys.clear();
+  return InstallRequire();
+}
+
+RegistrationResult State::InstallRequire() {
+  detail::Runtime &R = *Core;
+  if (R.RequireInstalled) {
+    // The global is the plain require, or the one that resolves first, so a
+    // state without a resolver pays nothing for one.
+    std::string Fault;
+    (void)detail::RunGuarded(
+        R,
+        [&] {
+          lua_rawgeti(R.L, LUA_REGISTRYINDEX,
+                      R.Resolve ? R.ResolvingRef : R.RequireRef);
+          const bool Locked = lua_getreadonly(R.L, LUA_GLOBALSINDEX) != 0;
+          lua_setreadonly(R.L, LUA_GLOBALSINDEX, 0);
+          lua_setfield(R.L, LUA_GLOBALSINDEX, "require");
+          lua_setreadonly(R.L, LUA_GLOBALSINDEX, Locked ? 1 : 0);
+        },
+        Fault);
     return RegistrationResult();
+  }
 
   lua_State *L = R.L;
   const detail::Target Pause =
@@ -1122,8 +1280,20 @@ RegistrationResult State::SetModuleLoader(ModuleLoader Loader) {
         lua_createtable(L, 0, 8);
         lua_pushvalue(L, -1);
         const int Cache = luna::detail::PinTop(L);
-        lua_call(L, 16, 2);
+        lua_createtable(L, 0, 4);
+        lua_pushvalue(L, -1);
+        const int Loading = luna::detail::PinTop(L);
+        lua_pushcfunction(L, &detail::ResolveModule, "require.resolve");
+        lua_call(L, 18, 3);
+        R.ModuleLoadingRef = Loading;
+        R.ResolvingRef = luna::detail::PinTop(L);
         const int Reload = luna::detail::PinTop(L);
+        lua_pushvalue(L, -1);
+        R.RequireRef = luna::detail::PinTop(L);
+        if (R.Resolve) {
+          lua_pop(L, 1);
+          lua_rawgeti(L, LUA_REGISTRYINDEX, R.ResolvingRef);
+        }
         // Written raw and around a sandbox, like any other registration.
         const bool Locked = lua_getreadonly(L, LUA_GLOBALSINDEX) != 0;
         lua_setreadonly(L, LUA_GLOBALSINDEX, 0);
@@ -1164,6 +1334,7 @@ Chunk State::Load(std::string_view Source, std::string_view Name) {
           [&] {
             lua_State *Co = lua_newthread(R.L);
             ThreadRef = luna::detail::PinTop(R.L);
+            detail::PrepareScriptThread(R, Co);
             Compiled = detail::CompileInto(Co, Source, Name, Error);
             if (Compiled)
               Function = luna::detail::PinTop(Co);
@@ -1200,7 +1371,8 @@ std::uint64_t State::Spawn(std::string_view Source, std::string_view Name) {
 }
 
 std::uint64_t State::SpawnWith(std::string_view Source, std::string_view Name,
-                               const std::shared_ptr<detail::TaskRecord> &Record) {
+                               const std::shared_ptr<detail::TaskRecord> &Record,
+                               const TaskBudget *Budget) {
   if (!IsReady())
     return 0;
 
@@ -1217,6 +1389,7 @@ std::uint64_t State::SpawnWith(std::string_view Source, std::string_view Name,
           [&] {
             Co = lua_newthread(R.L);
             ThreadRef = luna::detail::PinTop(R.L);
+            detail::PrepareScriptThread(R, Co);
             Compiled = detail::CompileInto(Co, Source, Name, Error);
           },
           Fault)) {
@@ -1244,6 +1417,19 @@ std::uint64_t State::SpawnWith(std::string_view Source, std::string_view Name,
   if (Record) {
     Record->Id = Entry.Id;
     Entry.Record = Record;
+  }
+  if (Budget) {
+    std::shared_ptr<detail::BudgetState> Limits = detail::MakeBudget(R, *Budget);
+    if (!Limits) {
+      luna::detail::Unpin(R.L, ThreadRef);
+      ErrorDiagnostic Failed(ErrorCategory::Runtime, kNoCategory);
+      if (Record)
+        detail::TaskRecord::Settle(Record, TaskStatus::Failed, Failed,
+                                   ValuePack());
+      ReportFailure(R, 0, std::move(Failed));
+      return 0;
+    }
+    detail::AttachBudget(R, Entry, std::move(Limits));
   }
   const std::uint64_t Id = Entry.Id;
   const std::size_t Index = detail::AddTask(R, std::move(Entry));
@@ -1318,7 +1504,7 @@ __attribute__((no_sanitize("thread")))
 #endif
 void DisarmInterruptIfIdle(Runtime &R) {
   if (!R.L || R.Settings.InstructionBudget != 0 || R.Profiler ||
-      (R.Debug && DebugPauseWanted(R)))
+      R.BudgetedTasks != 0 || (R.Debug && DebugPauseWanted(R)))
     return;
   lua_callbacks(R.L)->interrupt = nullptr;
   // A RequestInterrupt from another thread may have armed the hook just
@@ -1464,7 +1650,8 @@ ExecutionResult Chunk::Call(const ValuePack &Arguments) const {
 
 ExecutionResult
 Chunk::Run(const ValuePack &Arguments,
-           const std::shared_ptr<detail::TaskRecord> &Record) const {
+           const std::shared_ptr<detail::TaskRecord> &Record,
+           const TaskBudget *Budget) const {
   if (!Data)
     return ExecutionResult(
         ErrorDiagnostic(ErrorCategory::Runtime, "the chunk is not loaded"));
@@ -1511,6 +1698,14 @@ Chunk::Run(const ValuePack &Arguments,
   if (Record) {
     Record->Id = Entry.Id;
     Entry.Record = Record;
+  }
+  if (Budget) {
+    std::shared_ptr<detail::BudgetState> Limits = detail::MakeBudget(R, *Budget);
+    if (!Limits) {
+      luna::detail::Unpin(R.L, ThreadRef);
+      return ExecutionResult(ErrorDiagnostic(ErrorCategory::Runtime, kNoCategory));
+    }
+    detail::AttachBudget(R, Entry, std::move(Limits));
   }
   const std::size_t Index = detail::AddTask(R, std::move(Entry));
 
@@ -1886,5 +2081,409 @@ std::vector<std::string> ModuleWatcher::Changed() const {
       Names.push_back(Entry.first);
   }
   return Names;
+}
+
+namespace detail {
+BudgetState::~BudgetState() {
+  if (Owner && Category > 0)
+    Owner->CategoryTaken[Category] = false;
+}
+
+std::shared_ptr<BudgetState> MakeBudget(Runtime &R, const TaskBudget &Limits) {
+  auto Budget = std::make_shared<BudgetState>();
+  Budget->Limits = Limits;
+  if (Limits.MemoryBytes != 0) {
+    // Category 0 is everything else; a budget takes one of its own, preferring
+    // one nothing is still charged to.
+    int Chosen = 0;
+    for (int Category = 1; Category < LUA_MEMORY_CATEGORIES; ++Category) {
+      if (R.CategoryTaken[Category])
+        continue;
+      if (Chosen == 0 || lua_totalbytes(R.L, Category) == 0)
+        Chosen = Category;
+      if (lua_totalbytes(R.L, Category) == 0)
+        break;
+    }
+    if (Chosen == 0)
+      return nullptr;
+    R.CategoryTaken[Chosen] = true;
+    Budget->Owner = &R;
+    Budget->Category = Chosen;
+    Budget->Baseline = lua_totalbytes(R.L, Chosen);
+  }
+  return Budget;
+}
+
+void AttachBudget(Runtime &R, Task &Entry,
+                  std::shared_ptr<BudgetState> Budget) {
+  if (!Budget || Entry.Budget == Budget)
+    return;
+  if (!Entry.Budget)
+    ++R.BudgetedTasks;
+  if (Budget->Category > 0)
+    lua_setmemcat(Entry.Co, Budget->Category);
+  Entry.Budget = std::move(Budget);
+  ArmInterrupt(R.L);
+}
+
+// Called by the interrupt hook at each safepoint of a budgeted task. Returns
+// why the task must stop, or null.
+const char *BudgetExceeded(Runtime &R, lua_State *L) {
+  BudgetState &Budget = *R.ActiveBudget;
+  const TaskBudget &Limits = Budget.Limits;
+  ++Budget.Used;
+  ++Budget.UsedThisResume;
+  if ((Limits.InstructionsPerResume != 0 &&
+       Budget.UsedThisResume > Limits.InstructionsPerResume) ||
+      (Limits.Instructions != 0 && Budget.Used > Limits.Instructions))
+    return "task instruction budget exhausted";
+  if (Limits.MemoryBytes != 0 && Budget.Category > 0) {
+    const std::size_t Held = lua_totalbytes(L, Budget.Category);
+    if (Held > Budget.Baseline && Held - Budget.Baseline > Limits.MemoryBytes)
+      return "task memory budget exhausted";
+  }
+  // The clock is read every 256 safepoints, not at each.
+  if (Limits.TimePerResume.count() != 0 && (Budget.UsedThisResume & 255) == 0 &&
+      std::chrono::steady_clock::now() - Budget.ResumedAt > Limits.TimePerResume)
+    return "task time budget exhausted";
+  return nullptr;
+}
+
+void PrepareScriptThread(Runtime &R, lua_State *Co) {
+  if (R.EnvRef == LUA_NOREF)
+    return;
+  lua_rawgeti(Co, LUA_REGISTRYINDEX, R.EnvRef);
+  lua_replace(Co, LUA_GLOBALSINDEX);
+}
+} // namespace detail
+
+TaskHandle State::SpawnTask(std::string_view Source, std::string_view Name,
+                            const TaskBudget &Budget) {
+  if (!IsReady())
+    return TaskHandle();
+  std::shared_ptr<detail::TaskRecord> Record = detail::NewRecord(*Core);
+  if (SpawnWith(Source, Name, Record, &Budget) == 0)
+    detail::TaskRecord::Settle(
+        Record, TaskStatus::Failed,
+        ErrorDiagnostic(ErrorCategory::Runtime, "the task could not be made"),
+        ValuePack());
+  return TaskHandle(std::move(Record));
+}
+
+TaskHandle Chunk::Start(const ValuePack &Arguments,
+                        const TaskBudget &Budget) const {
+  if (!Data || !Data->R || !Data->Life ||
+      !Data->Life->Alive.load(std::memory_order_acquire))
+    return TaskHandle();
+  std::shared_ptr<detail::TaskRecord> Record = detail::NewRecord(*Data->R);
+  const ExecutionResult Ran = Run(Arguments, Record, &Budget);
+  if (!Ran.IsSuccess())
+    detail::TaskRecord::Settle(Record, TaskStatus::Failed, *Ran.Diagnostic(),
+                               ValuePack());
+  return TaskHandle(std::move(Record));
+}
+
+bool State::SetTaskBudget(std::uint64_t Handle, const TaskBudget &Budget) {
+  if (!IsReady())
+    return false;
+  detail::Runtime &R = *Core;
+  const std::optional<std::size_t> Index = detail::FindTask(R, Handle);
+  if (!Index)
+    return false;
+  std::shared_ptr<detail::BudgetState> Limits = detail::MakeBudget(R, Budget);
+  if (!Limits)
+    return false;
+  detail::AttachBudget(R, R.Tasks[*Index], std::move(Limits));
+  return true;
+}
+
+std::optional<TaskUsage> State::UsageOf(std::uint64_t Handle) const {
+  if (!Core)
+    return std::nullopt;
+  const std::optional<std::size_t> Index = detail::FindTask(*Core, Handle);
+  if (!Index || !Core->Tasks[*Index].Budget)
+    return std::nullopt;
+  const detail::BudgetState &Budget = *Core->Tasks[*Index].Budget;
+  TaskUsage Usage;
+  Usage.Instructions = Budget.Used;
+  Usage.Resumes = Budget.Resumes;
+  Usage.Time = Budget.Time;
+  if (Budget.Category > 0) {
+    const std::size_t Held = lua_totalbytes(Core->L, Budget.Category);
+    Usage.MemoryBytes = Held > Budget.Baseline ? Held - Budget.Baseline : 0;
+  }
+  return Usage;
+}
+
+namespace detail {
+namespace {
+// Name as a key: "./x" and "../x" against Base, "@alias/x" against an alias,
+// anything else from the root. Nothing for a name that leaves the root or is
+// not a plain path.
+std::optional<std::string>
+JoinModuleKey(std::string_view Base, std::string_view Name,
+              const std::map<std::string, std::string> &Aliases) {
+  if (Name.empty() || Name.find('\\') != std::string_view::npos ||
+      Name.find(':') != std::string_view::npos || Name.front() == '/')
+    return std::nullopt;
+  std::string Path;
+  if (Name.front() == '@') {
+    const std::size_t Slash = Name.find('/');
+    const std::string Alias(Name.substr(1, Slash == std::string_view::npos
+                                               ? std::string_view::npos
+                                               : Slash - 1));
+    const auto Found = Aliases.find(Alias);
+    if (Found == Aliases.end())
+      return std::nullopt;
+    Path = Found->second;
+    if (Slash != std::string_view::npos)
+      Path += "/" + std::string(Name.substr(Slash + 1));
+  } else if (Name.substr(0, 2) == "./" || Name.substr(0, 3) == "../") {
+    Path = std::string(Base) + "/" + std::string(Name);
+  } else {
+    Path = std::string(Name);
+  }
+
+  std::vector<std::string> Segments;
+  std::size_t Start = 0;
+  while (Start <= Path.size()) {
+    const std::size_t Slash = Path.find('/', Start);
+    const std::string Segment =
+        Path.substr(Start, Slash == std::string::npos ? std::string::npos
+                                                      : Slash - Start);
+    if (Segment == "..") {
+      if (Segments.empty())
+        return std::nullopt;
+      Segments.pop_back();
+    } else if (!Segment.empty() && Segment != ".") {
+      Segments.push_back(Segment);
+    }
+    if (Slash == std::string::npos)
+      break;
+    Start = Slash + 1;
+  }
+  if (Segments.empty())
+    return std::nullopt;
+  std::string Key;
+  for (const std::string &Segment : Segments)
+    Key += (Key.empty() ? "" : "/") + Segment;
+  return Key;
+}
+
+std::string FolderOf(std::string_view Key) {
+  const std::size_t Slash = Key.rfind('/');
+  return Slash == std::string_view::npos ? std::string()
+                                         : std::string(Key.substr(0, Slash));
+}
+
+std::optional<std::string> ReadWhole(const std::filesystem::path &File) {
+  std::ifstream Stream(File, std::ios::binary);
+  if (!Stream)
+    return std::nullopt;
+  return std::string(std::istreambuf_iterator<char>(Stream),
+                     std::istreambuf_iterator<char>());
+}
+
+struct DirectoryState {
+  std::filesystem::path Root;
+  std::map<std::string, std::string> Aliases;
+  std::mutex Lock;
+  // Keys this resolver produced, and whether each is a folder's init.luau,
+  // so a relative name asked from one resolves against the right folder.
+  std::map<std::string, bool, std::less<>> Keys;
+};
+} // namespace
+} // namespace detail
+
+ModuleResolver DirectoryResolver(std::filesystem::path Root,
+                                 std::map<std::string, std::string> Aliases) {
+  auto Shared = std::make_shared<detail::DirectoryState>();
+  Shared->Root = std::move(Root);
+  Shared->Aliases = std::move(Aliases);
+  ModuleResolver Resolver;
+  Resolver.Resolve = [Shared](std::string_view Name, std::string_view From)
+      -> std::optional<std::string> {
+    std::string Base;
+    {
+      std::lock_guard<std::mutex> Guard(Shared->Lock);
+      const auto Known = Shared->Keys.find(From);
+      if (Known != Shared->Keys.end())
+        Base = Known->second ? std::string(From) : detail::FolderOf(From);
+    }
+    std::optional<std::string> Key =
+        detail::JoinModuleKey(Base, Name, Shared->Aliases);
+    if (!Key)
+      return std::nullopt;
+    const std::optional<std::filesystem::path> File =
+        detail::ResolveModuleFile(Shared->Root, *Key);
+    if (!File)
+      return std::nullopt;
+    std::lock_guard<std::mutex> Guard(Shared->Lock);
+    Shared->Keys[*Key] = File->filename() == "init.luau";
+    return Key;
+  };
+  Resolver.Load = [Shared](std::string_view Key) -> std::optional<std::string> {
+    const std::optional<std::filesystem::path> File =
+        detail::ResolveModuleFile(Shared->Root, Key);
+    return File ? detail::ReadWhole(*File) : std::nullopt;
+  };
+  return Resolver;
+}
+
+ModuleResolver MapResolver(std::map<std::string, std::string> Sources) {
+  auto Shared =
+      std::make_shared<const std::map<std::string, std::string>>(std::move(Sources));
+  ModuleResolver Resolver;
+  Resolver.Resolve = [Shared](std::string_view Name, std::string_view From)
+      -> std::optional<std::string> {
+    const std::string Base =
+        Shared->count(std::string(From)) ? detail::FolderOf(From) : std::string();
+    std::optional<std::string> Key = detail::JoinModuleKey(Base, Name, {});
+    if (!Key || Shared->count(*Key) == 0)
+      return std::nullopt;
+    return Key;
+  };
+  Resolver.Load = [Shared](std::string_view Key) -> std::optional<std::string> {
+    const auto Found = Shared->find(std::string(Key));
+    if (Found == Shared->end())
+      return std::nullopt;
+    return Found->second;
+  };
+  return Resolver;
+}
+
+ModuleResolver ChainResolvers(std::vector<ModuleResolver> Chain) {
+  auto Shared = std::make_shared<const std::vector<ModuleResolver>>(std::move(Chain));
+  ModuleResolver Resolver;
+  Resolver.Resolve = [Shared](std::string_view Name, std::string_view From)
+      -> std::optional<std::string> {
+    for (const ModuleResolver &One : *Shared) {
+      if (!One.Resolve)
+        continue;
+      if (std::optional<std::string> Key = One.Resolve(Name, From))
+        return Key;
+    }
+    return std::nullopt;
+  };
+  Resolver.Load = [Shared](std::string_view Key) -> std::optional<std::string> {
+    for (const ModuleResolver &One : *Shared) {
+      if (!One.Load)
+        continue;
+      if (std::optional<std::string> Source = One.Load(Key))
+        return Source;
+    }
+    return std::nullopt;
+  };
+  return Resolver;
+}
+
+ModuleResolver
+ModuleWatcher::Resolver(std::map<std::string, std::string> Aliases) const {
+  ModuleResolver Resolver = DirectoryResolver(Data->Root, std::move(Aliases));
+  Resolver.Load = [Data = Data](std::string_view Key) -> std::optional<std::string> {
+    const std::optional<std::filesystem::path> File =
+        detail::ResolveModuleFile(Data->Root, Key);
+    if (!File)
+      return std::nullopt;
+    std::optional<std::string> Source = detail::ReadWhole(*File);
+    if (!Source)
+      return std::nullopt;
+    std::error_code Ignored;
+    const auto Written = std::filesystem::last_write_time(*File, Ignored);
+    std::lock_guard<std::mutex> Guard(Data->Lock);
+    Data->Files[std::string(Key)] = detail::WatchState::Seen{*File, Written};
+    return Source;
+  };
+  return Resolver;
+}
+
+namespace detail {
+void MakeScriptEnvironment(Runtime &R) {
+  lua_State *L = R.L;
+  if (R.EnvRef != LUA_NOREF)
+    luna::detail::Unpin(L, R.EnvRef);
+  R.EnvRef = LUA_NOREF;
+  std::string Fault;
+  (void)RunGuarded(
+      R,
+      [&] {
+        // As luaL_sandboxthread does: a table whose reads fall through to the
+        // globals, and whose writes stay in it.
+        lua_createtable(L, 0, 8);
+        lua_createtable(L, 0, 1);
+        lua_pushvalue(L, LUA_GLOBALSINDEX);
+        lua_setfield(L, -2, "__index");
+        lua_setreadonly(L, -1, 1);
+        lua_setmetatable(L, -2);
+        lua_setsafeenv(L, -1, 1);
+        R.EnvRef = luna::detail::PinTop(L);
+      },
+      Fault);
+}
+
+namespace {
+// Empties a table require captured, keeping the table itself.
+void ClearTable(lua_State *L, int Ref) {
+  if (Ref == LUA_NOREF)
+    return;
+  lua_rawgeti(L, LUA_REGISTRYINDEX, Ref);
+  lua_pushnil(L);
+  while (lua_next(L, -2) != 0) {
+    lua_pop(L, 1);
+    lua_pushvalue(L, -1);
+    lua_pushnil(L);
+    lua_rawset(L, -4);
+  }
+  lua_pop(L, 1);
+}
+} // namespace
+} // namespace detail
+
+bool State::Reset() {
+  if (!IsReady())
+    return false;
+  detail::Runtime &R = *Core;
+  if (R.HasRunning || R.PumpDepth != 0)
+    return false;
+
+  for (std::size_t Index = 0; Index < R.Tasks.size(); ++Index)
+    ReleaseTask(R, Index);
+  std::erase_if(R.Tasks, [](const detail::Task &Entry) { return Entry.Dead; });
+  R.DeadTasks = 0;
+  R.WaitCounts.clear();
+  {
+    std::lock_guard<std::mutex> Guard(R.Mail->Lock);
+    R.Mail->Entries.clear();
+    R.Mail->Full.store(false, std::memory_order_release);
+  }
+
+  std::string Fault;
+  (void)detail::RunGuarded(
+      R,
+      [&] {
+        detail::ClearTable(R.L, R.ModuleCacheRef);
+        detail::ClearTable(R.L, R.ModuleLoadingRef);
+      },
+      Fault);
+  R.ResolvedKeys.clear();
+  if (R.EnvRef != LUA_NOREF)
+    detail::MakeScriptEnvironment(R);
+
+  if (IsProfiling())
+    (void)StopProfiler();
+  if (R.Debug)
+    Debug().Detach();
+  ResetCallStatistics();
+  R.ClearStop();
+  R.Clock = 0.0;
+  R.NextDue = 0.0;
+  R.FailedTasks = 0;
+  lua_gc(R.L, LUA_GCCOLLECT, 0);
+  return true;
+}
+
+void State::LockConfiguration() noexcept {
+  if (Core)
+    Core->ConfigurationLocked = true;
 }
 } // namespace luna

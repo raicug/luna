@@ -146,4 +146,4 @@ registry.Register("wait", [](double seconds) { luna::Suspend(seconds); });
 
 ---
 
-[← Previous: State and lifetime](state-and-lifetime.md) · [Documentation index](README.md) · [Next: Values and conversion →](values-and-conversion.md)
+[← Previous: State pooling](state-pooling.md) · [Documentation index](README.md) · [Next: Values and conversion →](values-and-conversion.md)

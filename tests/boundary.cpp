@@ -8,6 +8,9 @@
 #include <luna/stats.hpp>
 #include <luna/debug.hpp>
 #include <luna/async.hpp>
+#include <luna/handle.hpp>
+#include <luna/serialize.hpp>
+#include <luna/pool.hpp>
 #include <luna/luna.hpp>
 
 #include <cstdio>

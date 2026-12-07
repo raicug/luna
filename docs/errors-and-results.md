@@ -92,6 +92,7 @@ A refused `Commit()` publishes nothing. These are the messages, grouped by cause
 | `which is declared later in the same commit` | A base in the same batch, after the derived class |
 | `registration failed: ...` | A Lua error during linking: read-only globals (`State::Sandbox` was called), or out of memory |
 | `the state is not ready` / `the state is gone` / `registry is not attached` | The registry has no live state |
+| `the state's bindings are locked` / `the module loader is locked` | `LockConfiguration` was called, as a `StatePool` does |
 
 Everything before `registration failed` is found by validation, before any VM or model state changes. A `registration failed` happens after linking started, and is rolled back: the VM tables, the symbol list, the overload sets and the classes the batch created are all put back, and what the attempt built is collected.
 
@@ -119,6 +120,11 @@ Everything before `registration failed` is found by validation, before any VM or
 | `ReloadModule` before `SetModuleLoader` | `Runtime` | `no module is loaded: SetModuleLoader installs require` |
 | `Await` of a handle from another state, or an empty one | `Runtime` | `the task belongs to another state` / `the task handle is empty` |
 | A task cancelled, or dropped unfinished (`TaskHandle::Error`) | `Runtime` | `the task ended without finishing` |
+| A script over its `TaskBudget` | `Interrupted` | `task instruction budget exhausted`, `task memory budget exhausted` or `task time budget exhausted` |
+| A memory budget with all 255 memory categories taken | `Runtime` | `a memory budget needs a memory category, and all 255 are taken` |
+| A name a resolver cannot resolve | `Runtime` | `module './x' was not found from 'ui/menu'` |
+| A handle parameter given another instance | `Runtime` | `argument 1 of Name: expected a handle, ...` |
+| `serialize.encode` of a cycle, a function or an unencodable instance | `Runtime` | `cannot serialize a table that contains itself`, `cannot serialize a function`, `cannot serialize an instance of X` |
 
 ## Failures nobody is waiting for
 
@@ -130,4 +136,4 @@ A C++ exception thrown by a callable becomes a Luau error, so a script can `pcal
 
 ---
 
-[← Previous: Safety and limits](safety-and-limits.md) · [Documentation index](README.md) · [Next: Reflection and definitions →](reflection-and-definitions.md)
+[← Previous: Resource budgets](resource-budgets.md) · [Documentation index](README.md) · [Next: Reflection and definitions →](reflection-and-definitions.md)

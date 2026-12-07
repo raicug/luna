@@ -777,6 +777,7 @@ struct StagedClass {
   const void *Token = nullptr;
   std::string BaseName;
   std::shared_ptr<LifetimeHandle::Control> Lifetime;
+  bool Interned = false;
   const void *BaseToken = nullptr;
   std::ptrdiff_t BaseOffset = 0;
   std::vector<StagedCall> Calls;
@@ -1112,6 +1113,14 @@ public:
   // read.
   ClassBuilder &BorrowedFrom(const LifetimeHandle &Handle) {
     Staged_.Lifetime = Handle.ControlBlock();
+    return *this;
+  }
+
+  // Hands a script the same userdata every time the same object is returned
+  // by pointer, reference or shared_ptr, so == and table keys work on
+  // instances. A copy returned by value is still a new instance.
+  ClassBuilder &Interned() {
+    Staged_.Interned = true;
     return *this;
   }
 

@@ -146,4 +146,4 @@ It is stored with the class for tooling that wants an identity that survives a r
 
 ---
 
-[← Previous: Values and conversion](values-and-conversion.md) · [Documentation index](README.md) · [Next: Classes and userdata →](classes-and-userdata.md)
+[← Previous: Serialization](serialization.md) · [Documentation index](README.md) · [Next: Classes and userdata →](classes-and-userdata.md)

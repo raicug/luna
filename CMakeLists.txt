@@ -74,6 +74,8 @@ add_library(luna STATIC
     src/stats.cpp
     src/debug.cpp
     src/async.cpp
+    src/serialize.cpp
+    src/pool.cpp
 )
 
 add_library(luna::luna ALIAS luna)

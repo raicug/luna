@@ -53,6 +53,10 @@ struct ClassInfo {
   Target IndexFallback;
   // Instances are tagged userdata with tag Id; see Model::ClaimTag.
   bool Tagged = false;
+  // One userdata per native object: a weak table from pointer to instance,
+  // made on the first push.
+  bool Interned = false;
+  mutable int InternRef = LUA_NOREF;
 
   // What __namecall dispatches through: the bound methods in the members
   // table, keyed by the address of their interned name, which is the address

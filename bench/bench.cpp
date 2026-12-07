@@ -627,6 +627,151 @@ void DefinitionsBuild() {
       std::chrono::duration<double, std::nano>(Stop - Start).count(), 0.0,
       50e6});
 }
+
+void BudgetOff() {
+  constexpr std::size_t kIterations = 2000000;
+  luna::State Used;
+  luna::TaskBudget Budget;
+  Budget.Instructions = 1u << 30;
+  Budget.MemoryBytes = 1u << 30;
+  (void)Used.Execute(kCallLoop, "budgeted", Budget);
+  const double BoundNs =
+      Measure(kIterations, [&Used]() { (void)Used.Execute(kCallLoop); });
+  luna::State Plain;
+  const double RawNs =
+      Measure(kIterations, [&Plain]() { (void)Plain.Execute(kCallLoop); });
+  Results.push_back(Result{"Luau call loop, after a budgeted task ended",
+                           BoundNs, RawNs, 3.0});
+}
+
+void BudgetOn() {
+  constexpr std::size_t kIterations = 2000000;
+  luna::State Budgeted;
+  luna::TaskBudget Budget;
+  Budget.Instructions = 1ull << 40;
+  Budget.MemoryBytes = 1u << 30;
+  const double BoundNs = Measure(kIterations, [&Budgeted, &Budget]() {
+    (void)Budgeted.Execute(kCallLoop, "budgeted", Budget);
+  });
+  luna::State Plain;
+  const double RawNs =
+      Measure(kIterations, [&Plain]() { (void)Plain.Execute(kCallLoop); });
+  Results.push_back(Result{"Luau call loop, in a task with a budget", BoundNs,
+                           RawNs, 30.0});
+}
+
+void RequireResolved() {
+  constexpr std::size_t kIterations = 500000;
+  luna::State State;
+  (void)State.SetModuleResolver(luna::MapResolver({{"lib/m", "return {}"}}));
+  const double BoundNs = Measure(kIterations, [&State]() {
+    (void)State.Execute(
+        "local m for i = 1, 500000 do m = require('lib/m') end");
+  });
+  luna::State Plain;
+  const double RawNs = Measure(kIterations, [&Plain]() {
+    (void)Plain.Execute(
+        "local cache = {['lib/m'] = {}}\n"
+        "local function req(name)\n"
+        "  if type(name) ~= 'string' then error('bad name') end\n"
+        "  local found = cache[name]\n"
+        "  if found ~= nil then return found end\n"
+        "end\n"
+        "local m for i = 1, 500000 do m = req('lib/m') end");
+  });
+  Results.push_back(Result{"require of a loaded module, through a resolver",
+                           BoundNs, RawNs, 300.0});
+}
+
+// Returning a handle finds the instance the object already has; returning a
+// raw pointer makes a new one each time.
+void HandleReturn() {
+  constexpr std::size_t kIterations = 500000;
+  luna::State State;
+  luna::ClassBuilder<Small> Smalls = State.Bindings().RegisterClass<Small>(
+      "Small", luna::StableTypeKey("bench.Small"));
+  (void)Smalls.Commit();
+  static Small Object;
+  static luna::Handle<Small> Held(&Object);
+  State.Bindings().Register("handle", [] { return Held; });
+  State.Bindings().Register("pointer", [] { return &Object; });
+  const double BoundNs = Measure(kIterations, [&State]() {
+    (void)State.Execute("local h for i = 1, 500000 do h = handle() end");
+  });
+  const double RawNs = Measure(kIterations, [&State]() {
+    (void)State.Execute("local h for i = 1, 500000 do h = pointer() end");
+  });
+  Results.push_back(Result{"return a handle, against a borrowed pointer",
+                           BoundNs, RawNs, 100.0});
+}
+
+void SerializeTable() {
+  constexpr std::size_t kIterations = 20000;
+  luna::State State;
+  (void)luna::RegisterSerialization(State.Bindings());
+  const double BoundNs = Measure(kIterations, [&State]() {
+    (void)State.Execute(
+        "local t = {name = 'box', tags = {'a', 'b', 'c'}, size = {x = 1, y = 2}}\n"
+        "for i = 1, 40 do t['f' .. i] = i end\n"
+        "for i = 1, 20000 do\n"
+        "  local u = serialize.decode(serialize.encode(t))\n"
+        "end");
+  });
+  Results.push_back(Result{"serialize.encode + decode, 43-field table",
+                           BoundNs, 0.0, 50000.0});
+}
+
+void PooledLease() {
+  constexpr int kIterations = 200;
+  auto Setup = [](luna::State &State) {
+    luna::BindingRegistry Registry = State.Bindings();
+    for (int Index = 0; Index < 100; ++Index)
+      Registry.Register("Fn" + std::to_string(Index),
+                        [](double Value) { return Value + 1.0; });
+    (void)luna::RegisterTaskLibrary(Registry);
+  };
+  luna::StatePoolOptions Options;
+  Options.Setup = Setup;
+  luna::StatePool Pool(Options);
+  Pool.Prewarm(1);
+  const auto PooledStart = Clock::now();
+  for (int Index = 0; Index < kIterations; ++Index) {
+    luna::StatePool::Lease Lease = Pool.Acquire();
+    (void)Lease->Execute("x = Fn1(1)");
+  }
+  const auto PooledStop = Clock::now();
+  const auto FreshStart = Clock::now();
+  for (int Index = 0; Index < kIterations; ++Index) {
+    luna::State Fresh;
+    Setup(Fresh);
+    (void)Fresh.Execute("x = Fn1(1)");
+  }
+  const auto FreshStop = Clock::now();
+  Results.push_back(Result{
+      "pooled lease, run, return; against a new state",
+      std::chrono::duration<double, std::nano>(PooledStop - PooledStart)
+              .count() /
+          kIterations,
+      std::chrono::duration<double, std::nano>(FreshStop - FreshStart).count() /
+          kIterations,
+      0.0});
+}
+
+void IsolatedGlobals() {
+  constexpr std::size_t kIterations = 1000000;
+  constexpr const char *kGlobals =
+      "for i = 1, 1000000 do counter = (counter or 0) + math.abs(i) end";
+  luna::StateOptions Options;
+  Options.IsolateGlobals = true;
+  luna::State Isolated(Options);
+  const double BoundNs =
+      Measure(kIterations, [&Isolated]() { (void)Isolated.Execute(kGlobals); });
+  luna::State Plain;
+  const double RawNs =
+      Measure(kIterations, [&Plain]() { (void)Plain.Execute(kGlobals); });
+  Results.push_back(Result{"global read and write, isolated globals", BoundNs,
+                           RawNs, 20.0});
+}
 } // namespace
 
 int main(int Argc, char **Argv) {
@@ -653,6 +798,13 @@ int main(int Argc, char **Argv) {
   RequireLoaded();
   PromiseRoundTrip();
   DefinitionsBuild();
+  BudgetOff();
+  BudgetOn();
+  RequireResolved();
+  HandleReturn();
+  SerializeTable();
+  PooledLease();
+  IsolatedGlobals();
   const int Failed = Print();
 
   for (int Index = 1; Index + 1 < Argc; ++Index) {

@@ -8,6 +8,7 @@
 
 #include <cstdlib>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -21,6 +22,7 @@
 namespace luna {
 namespace detail {
 struct TaskRecord;
+struct BudgetState;
 struct StatsCore;
 struct ProfilerCore;
 struct DebugCore;
@@ -87,6 +89,24 @@ struct Task {
 
   // Set when the host holds a TaskHandle for this task: its result is kept.
   std::shared_ptr<TaskRecord> Record;
+  // Set for a task with a TaskBudget; tasks it starts may share it.
+  std::shared_ptr<BudgetState> Budget;
+};
+
+// A TaskBudget and what has been used against it.
+struct BudgetState {
+  TaskBudget Limits;
+  Runtime *Owner = nullptr;
+  // The Luau memory category the budget's tasks allocate in, and the bytes it
+  // already held when the budget took it.
+  int Category = 0;
+  std::size_t Baseline = 0;
+  std::uint64_t Used = 0;
+  std::uint64_t UsedThisResume = 0;
+  std::uint64_t Resumes = 0;
+  std::chrono::nanoseconds Time{0};
+  std::chrono::steady_clock::time_point ResumedAt;
+  ~BudgetState();
 };
 
 struct MemoryArena {
@@ -132,6 +152,19 @@ struct Runtime {
   bool BudgetTripped = false;
   bool LastInterrupted = false;
   double Clock = 0.0;
+  // Memory categories a budget holds. Before Tasks, so a budget released as
+  // the task list is destroyed still finds it.
+  bool CategoryTaken[LUA_MEMORY_CATEGORIES]{};
+  // The budget of the task running now, and how many live tasks have one: the
+  // interrupt hook stays installed while any do.
+  BudgetState *ActiveBudget = nullptr;
+  std::size_t BudgetedTasks = 0;
+  // With StateOptions::IsolateGlobals, the table scripts use as their globals;
+  // it reads through to the real ones.
+  int EnvRef = LUA_NOREF;
+  // Instances made for luna::Handle, by control block, in a weak table made on
+  // first use.
+  int HandlesRef = LUA_NOREF;
   // A closure made at start-up that runs a job under lua_pcall, so setting a
   // guarded call up allocates nothing and cannot itself run out of memory.
   int GuardRef = LUA_NOREF;
@@ -160,8 +193,21 @@ struct Runtime {
   // What require reads modules through, and whether require is installed.
   ModuleLoader Modules;
   bool RequireInstalled = false;
+  // Set by a StatePool: commits, the module loader and the resolver are
+  // refused.
+  bool ConfigurationLocked = false;
   int ModuleCacheRef = LUA_NOREF;
   int ReloadRef = LUA_NOREF;
+  // Modules mid-load, and require's settings (its resolve function).
+  int ModuleLoadingRef = LUA_NOREF;
+  // The plain require and the one that resolves names first.
+  int RequireRef = LUA_NOREF;
+  int ResolvingRef = LUA_NOREF;
+  std::function<std::optional<std::string>(std::string_view, std::string_view)>
+      Resolve;
+  // What each (requiring chunk, name) resolved to, so a require that hits the
+  // cache does not ask the resolver again.
+  std::unordered_map<std::string, std::string> ResolvedKeys;
   std::uint64_t FailedTasks = 0;
   // Every bound callable pushed into this VM, on a circular list with this as
   // its head, so call statistics can reach callables that already exist.
@@ -239,6 +285,12 @@ void PostToMailbox(Mailbox &Mail, const void *Key,
                    std::function<int(void *)> Values);
 void FinishRecord(Runtime &R, std::size_t Index, const ErrorDiagnostic *Failure);
 void DropRecord(Runtime &R, std::size_t Index);
+// Gives a thread made for a script the script environment, when isolated.
+void PrepareScriptThread(Runtime &R, lua_State *Co);
+void MakeScriptEnvironment(Runtime &R);
+std::shared_ptr<BudgetState> MakeBudget(Runtime &R, const TaskBudget &Limits);
+void AttachBudget(Runtime &R, Task &Entry, std::shared_ptr<BudgetState> Budget);
+const char *BudgetExceeded(Runtime &R, lua_State *L);
 
 inline Model *ModelFromLua(lua_State *L) noexcept {
   Runtime *R = RuntimeFromLua(L);

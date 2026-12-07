@@ -118,4 +118,4 @@ template <> struct luna::detail::CustomCodec<Money, void> {
 
 ---
 
-[← Previous: Registering functions](registering-functions.md) · [Documentation index](README.md) · [Next: Namespaces, constants and enums →](namespaces-constants-and-enums.md)
+[← Previous: Registering functions](registering-functions.md) · [Documentation index](README.md) · [Next: Serialization →](serialization.md)

@@ -28,6 +28,9 @@ How luna is put together behind the public headers. Read this when you are chang
 | `stats.hpp` | `RuntimeStatistics`, `CallStatistic`, `ProfilerOptions`, `ProfileReport` |
 | `debug.hpp` | `Debugger`, `PausedScript`, `Breakpoint`, `StackFrame`, `DebugVariable` |
 | `async.hpp` | `Promise`, `Async`, `FromFuture`, and the codec that makes a returned promise wait |
+| `handle.hpp` | `Handle<T>` and its codec |
+| `serialize.hpp` | `Serialize`, `Deserialize`, `ToJson`, `FromJson`, `RegisterSerialization` |
+| `pool.hpp` | `StatePool`, `StatePoolOptions` |
 | `src/runtime.hpp` | `Runtime`: the VM, scheduler, memory arena and guard |
 | `src/model.*` | `Model`: classes, symbols, overload lists and the undo log |
 | `src/registry.cpp` | `Commit`: validation, linking, rollback |
@@ -39,6 +42,10 @@ How luna is put together behind the public headers. Read this when you are chang
 | `src/stats.cpp` | `Statistics`, call statistics (the callable list and the counting thunk), the profiler |
 | `src/debug.cpp` | The debugger: chunk tracking, breakpoints, the hooks, stepping, `PausedScript` |
 | `src/async.cpp` | `PromiseCore`: settling, awaiting, the wake a settle posts |
+| `src/state.cpp` (budgets, resolvers, reset) | `BudgetState`, `TaskBudget` checks, `DirectoryResolver` and friends, `Reset`, the script environment |
+| `src/userdata.cpp` (handles) | Handle instances and interning: weak tables from control block or pointer to instance |
+| `src/serialize.cpp` | The binary form and JSON, for `OwnedValue` and straight from the Luau stack |
+| `src/pool.cpp` | `StatePool` |
 | `src/tasklib.cpp` | `RegisterTaskLibrary`: `task.*` on top of `StartTask` |
 | `src/signals.cpp` | `ScriptSignal`, `ScriptConnection`, `RegisterScriptSignals` |
 | `src/docs.cpp` | `.d.luau` generation from the symbols' types |
@@ -130,6 +137,10 @@ Registering a name a second time builds an **overload set**: one closure whose u
 ## Interrupts and budgets
 
 `lua_Callbacks::interrupt` is installed lazily: at construction when a budget is set, otherwise on the first `RequestInterrupt`, `StartProfiler` or `Debugger::RequestPause`. The hook ignores collector steps, decrements the budget, checks the atomic stop flag, and raises the reason with `lua_error` after making room on the stack. The reason string is behind a mutex. With no stop pending, it takes a profiler sample when one is due and serves a debugger's pause request; each is a null check when unused. `DisarmInterruptIfIdle` takes the hook away when the profiler stops or a pause is served and nothing else needs it, then checks the stop flag again, so a `RequestInterrupt` racing it from another thread is never lost.
+
+## Budgets
+
+A `TaskBudget` becomes a shared `BudgetState` on each task it covers; `StartTaskWith` and `Adopt` hand the running task's to the tasks it makes when `Inherit` is set. `ResumeTask` makes the resumed task's budget `ActiveBudget`, and the interrupt hook, installed while `BudgetedTasks` is not zero, counts safepoints against it and compares the bytes charged to its Luau memory category (`lua_setmemcat` on the task's thread) with the limit.
 
 ## The debugger
 

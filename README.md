@@ -50,6 +50,16 @@ scripts against them. Scripts can wait without blocking a thread.
 - **A debugger.** Breakpoints by chunk and line, stepping, frames, locals,
   upvalues and evaluation in a paused frame, built on Luau's own hooks.
   These last three are off until asked for and cost nothing until then.
+- **Per-script budgets.** A `TaskBudget` caps one script's instructions, memory
+  and time, shared with the tasks it starts.
+- **Module resolvers.** `SetModuleResolver` with `DirectoryResolver` gives
+  relative `require` names, `@alias/` folders and one cache entry per module.
+- **State pooling.** `StatePool` leases ready states across threads and resets
+  each one on return; `IsolateGlobals` keeps every lease's globals apart.
+- **Object handles.** `luna::Handle<T>` revokes one host object for scripts, and
+  `Interned()` gives a class one instance per native object.
+- **Serialization.** A versioned binary form and JSON, from the host and from
+  scripts, with hooks for instances.
 
 An interactive ImGui demo is included as a separate target that consumes the
 library the same way any host does.
