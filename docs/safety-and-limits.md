@@ -1,6 +1,15 @@
 # Safety and limits
 
-How to stop a runaway script, cap what it can allocate, and keep it from rewriting the bindings you gave it.
+This page covers the ways to stop or contain a script: interrupting it from any thread, a per-resume instruction budget, a memory ceiling, removing unsafe libraries, sandboxing the globals, and the protections luna puts on what you registered. To limit one script rather than the whole state, see [Resource budgets](resource-budgets.md).
+
+```cpp
+luna::StateOptions options;
+options.InstructionBudget = 50'000'000;   // per resume
+options.MemoryLimitBytes = 64u << 20;     // 64 MiB
+options.StripUnsafeLibs = true;
+options.Sandbox = true;
+luna::State state(options);
+```
 
 ## Interrupting a script
 
@@ -8,7 +17,7 @@ How to stop a runaway script, cap what it can allocate, and keep it from rewriti
 state.RequestInterrupt("stopped by the host");   // safe from any thread
 ```
 
-Luau calls an interrupt hook at every **safepoint**: loop back edges, calls and returns. luna's hook raises the host's reason as an error, so the script stops at its next safepoint, even inside `while true do end`. No budget or option is needed.
+Luau calls an interrupt hook at every safepoint: loop back edges, calls and returns. luna's hook raises the host's reason as an error, so the script stops at its next safepoint, even inside `while true do end`. No budget or option is needed.
 
 ```cpp
 std::thread watchdog([&] {
@@ -19,31 +28,27 @@ const luna::ExecutionResult result = state.Execute(source);   // returns, interr
 watchdog.join();
 ```
 
-The result reports `ErrorCategory::Interrupted` and `IsInterrupted()`, and its message is the reason you gave.
+The result's category is `ErrorCategory::Interrupted`, `IsInterrupted()` is true, and its message is the reason you gave.
 
-| Call | Notes |
+| Call | What it does |
 | --- | --- |
-| `RequestInterrupt(reason)` | Callable from any thread. Installs the hook if it is not installed yet. |
-| `ClearInterrupt()` | Lets the state run again |
-| `IsInterruptPending()` | Whether a request is waiting |
+| `RequestInterrupt(reason)` | Stops the running script at its next safepoint. Safe from any thread. |
+| `ClearInterrupt()` | Lets scripts run again |
+| `IsInterruptPending()` | Whether a request is still in force |
 
-An interrupt is **sticky**: until `ClearInterrupt()`, every script stops at its first safepoint and `Execute` refuses to start. A script that never reaches a safepoint (straight-line code with no loop and no calls) cannot be interrupted, but it also cannot run long.
+An interrupt stays in force until `ClearInterrupt()`. Until then every script stops at its first safepoint, and `Execute`, `Chunk::Call`, `State::Call` and `ReloadModule` refuse to start.
 
-A native function is not interrupted while it runs. A long native call stops the script only when it returns.
+A script that never reaches a safepoint (straight-line code with no loop and no call) cannot be interrupted, but it cannot run for long either. A native function is not interrupted while it runs; the script stops when it returns.
 
 ## The instruction budget
 
 ```cpp
-luna::StateOptions options;
 options.InstructionBudget = 50'000'000;
-luna::State state(options);
 ```
 
-The budget is the same hook counting safepoints. A script that uses them all stops with `instruction budget exhausted` and `ErrorCategory::Interrupted`. It is re-armed on each resume, so a script that yields gets a fresh budget every time it is resumed, and a long-lived task is not killed for being long-lived, only a single slice that runs too long.
+The budget counts safepoints with the same hook. A script that uses them all stops with `instruction budget exhausted` and `ErrorCategory::Interrupted`. The count starts again on each resume, so a script that yields gets a fresh budget each time. A long-lived task is not stopped for living long, only for one slice that runs too long.
 
-It is off by default (`0`). There is no single-stepping, so arming it costs one counter decrement per safepoint.
-
-To limit one script rather than the whole state, give it a `TaskBudget`; see [Resource budgets](resource-budgets.md).
+It is off by default (0). On, it costs one counter decrement per safepoint.
 
 ## The memory limit
 
@@ -51,35 +56,35 @@ To limit one script rather than the whole state, give it a `TaskBudget`; see [Re
 options.MemoryLimitBytes = 64u << 20;
 ```
 
-A ceiling on the Luau allocator. An allocation past it fails with Luau's `not enough memory`, as a normal error the script can `pcall`, and the state stays usable.
+A ceiling on everything the VM allocates. An allocation past it fails with Luau's `not enough memory`, as an ordinary error a script can catch with `pcall`, and the state stays usable.
 
 The limit holds everywhere:
 
-- Creating a task and compiling into it (`Execute`, `Spawn`, `Load`, `Chunk::Call`) report the failure as a result.
-- A registration that runs out of memory is **undone** and reported as a failed `RegistrationResult`. While luna puts things back it lifts the limit, then restores it and collects what the failed attempt built.
+- Making a task and compiling into it (`Execute`, `Spawn`, `Load`, `Chunk::Call`) report the failure as a result.
+- A registration that runs out of memory is rolled back and reported as a failed `RegistrationResult`. While luna rolls it back, it lifts the limit, then puts it back and collects what the failed attempt made.
 
-Leave some headroom above what a state needs to start and run; a state filled to its limit has nothing left to make a task with.
+Leave room above what the state needs to start and run. A state filled to its limit has nothing left to make a task with. `state.MemoryUsed()` reports the bytes the VM holds.
 
-`state.MemoryUsed()` reports the bytes the VM holds.
-
-## Stripping libraries
+## Removing libraries
 
 ```cpp
 options.StripUnsafeLibs = true;
 ```
 
-Sets `io`, `package` and `debug` to `nil`. `os` stays, because Luau's `os` is only `clock`, `time`, `date` and `difftime`.
+Sets `io`, `package` and `debug` to `nil`. `os` stays, because Luau's `os` only has `clock`, `time`, `date` and `difftime`.
 
 ## Sandboxing
 
-`state.Sandbox()` makes the globals and the standard library read-only. Do it after every registration, because registering writes globals and is refused once they are locked. To keep registering after scripts are locked out, use `StateOptions::Sandbox` instead (see [State and lifetime](state-and-lifetime.md#sandboxing)):
+`state.Sandbox()` makes the globals and the standard library read-only. Do it after every registration, because registering writes globals and is refused once they are locked. `StateOptions::Sandbox` sandboxes from the start and still lets the host register. See [State and lifetime](state-and-lifetime.md#sandboxing).
 
 ```cpp
 registry.Register("Seven", [] { return 7.0; });
 state.Sandbox();
 state.Execute("_G.Injected = 1");     // an error
-registry.Register("Late", [] {});      // refused: "...register before sandboxing"
+registry.Register("Late", [] {});      // refused: ...register before sandboxing
 ```
+
+A sandboxed script cannot set globals at all. With `StateOptions::IsolateGlobals` as well, each script's globals go into a table of its own; see [State pooling](state-pooling.md).
 
 ## Locked bindings
 
@@ -89,25 +94,25 @@ A script can reach the tables behind what you registered, so luna locks them:
 | --- | --- |
 | A class's metatable | `getmetatable(instance)` returns `The metatable is locked`, never the table |
 | The class table (`Studio.Sprite`) and the tables behind it | Read-only |
-| Enum tables and enumerator objects | Read-only |
+| Enum tables and enumerators | Read-only |
 
-The host can still extend a class in a later commit. luna lifts the lock for the commit and restores it afterwards. Namespace tables are covered by `Sandbox()` or `StateOptions::Sandbox`, not by this.
+The host can still extend a class in a later commit; luna lifts the lock while it writes and restores it. Namespace tables are covered by sandboxing, not by this.
 
 ## Modules
 
-`require` only exists once the host calls `SetModuleLoader`, and it only finds what the loader returns. `luna::DirectoryLoader(root)` refuses absolute paths, backslashes and `..` segments, so a script cannot read files outside `root`. See [Tasks and scheduling](tasks-and-scheduling.md#modules).
+`require` only exists once the host installs it, and it only finds what the loader or resolver returns. `DirectoryLoader` and `DirectoryResolver` refuse absolute paths, backslashes and names that climb out of their root. See [Modules](modules.md).
 
 ## Borrowed pointers
 
-A script that keeps a borrowed instance can outlive the object it points at. `ClassBuilder::BorrowedFrom(handle)` ties every borrowed instance of a class to a `LifetimeHandle`, and `handle.Invalidate()` makes them fail with `the instance is no longer available`. See [Classes and userdata](classes-and-userdata.md#ownership).
+A script that keeps a borrowed instance can outlive the object it points at. `ClassBuilder::BorrowedFrom(handle)` ties every borrowed instance of a class to a `LifetimeHandle`, and `handle.Invalidate()` makes them fail with `the instance is no longer available`. A [`Handle<T>`](object-handles.md) does the same for one object. See [Classes and userdata](classes-and-userdata.md#ownership).
 
 ## Type confusion
 
-A class-typed parameter never accepts an instance of another class, and never accepts anything if its class is unregistered. luna refuses a registration that names an unregistered class, because the class's id is resolved when the callable is linked.
+A class-typed parameter never accepts an instance of another class, and never accepts anything if its class is not registered. luna refuses a registration that names a class that is not registered, because each class-typed parameter is resolved when the function is linked.
 
 ## Misspelt members
 
-By default a class returns `nil` for a member it does not have. With `StrictMembers` it raises an error naming the member and the class, which catches a typo where it is written.
+By default a class returns `nil` for a member it does not have. With `StrictMembers` it raises an error naming the member and the class, which catches a typo where it is written:
 
 ```cpp
 options.StrictMembers = true;
@@ -115,10 +120,10 @@ options.StrictMembers = true;
 
 ## What is not protected
 
-- A `State` is not thread-safe beyond the interrupt calls. See [State and lifetime](state-and-lifetime.md#threads).
-- A script can still use all the CPU a native function it calls uses.
-- Two scripts in one state share globals, unless you sandbox them.
+- A `State` is not thread-safe beyond the calls listed in [State and lifetime](state-and-lifetime.md#threads).
+- A script can use as much CPU as the native functions it calls.
+- Two scripts in one state share globals, unless the state is sandboxed or uses `IsolateGlobals`.
 
 ---
 
-[← Previous: Signals and delegates](signals-and-delegates.md) · [Documentation index](README.md) · [Next: Resource budgets →](resource-budgets.md)
+[← Previous: State pooling](state-pooling.md) · [Documentation index](README.md) · [Next: Resource budgets →](resource-budgets.md)

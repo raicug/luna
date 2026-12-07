@@ -1,6 +1,6 @@
 # Module resolvers
 
-`SetModuleLoader` passes the name a script gives `require` to the loader exactly as written, so `require("./util")` means the same module from every file. A resolver turns the name into a **key** first, the module's canonical name, asked from the module that wants it. Relative names work, two spellings of one module share it, and aliases name folders.
+A plain [module loader](modules.md) receives the name a script passes to `require` exactly as written, so `require("./util")` means the same module from every file. A resolver turns the name into a key first: the module's canonical name, worked out from the module that asked. Relative names work, two spellings of one module share it, and aliases can name folders. This page covers resolvers, the ones luna provides, and how they run.
 
 ```cpp
 state.SetModuleResolver(luna::DirectoryResolver("scripts", {{"shared", "lib/shared"}}));
@@ -8,12 +8,12 @@ state.SetModuleResolver(luna::DirectoryResolver("scripts", {{"shared", "lib/shar
 
 ```lua
 -- scripts/ui/menu.luau
-local button = require("./button")         -- ui/button
-local log = require("@shared/log")         -- lib/shared/log
-local config = require("config")           -- config
+local button = require("./button")   -- the key is ui/button
+local log = require("@shared/log")    -- lib/shared/log
+local config = require("config")      -- config
 ```
 
-## Resolvers
+## Writing a resolver
 
 ```cpp
 struct ModuleResolver {
@@ -23,29 +23,50 @@ struct ModuleResolver {
 };
 ```
 
-`Resolve` maps a name, asked from the chunk named `From`, to a key, or nothing when there is no such module. `From` is the requiring module's key, or the chunk name of a script (`"luna"` for an unnamed one). `Load` gives a key's source. An exception either throws becomes the script's error.
-
-The key is what the module goes by everywhere: the `require` cache, `LoadedModules()`, `ReloadModule`, `ModuleWatcher::Changed()`, error messages, and the module's chunk name, so tracebacks and the debugger see `ui/button`.
-
-| Resolver | Names |
+| Field | Meaning |
 | --- | --- |
-| `DirectoryResolver(root, aliases)` | Files under `root`. `"./x"` and `"../x"` are relative to the requiring module (a module from `init.luau` is its folder); `"@alias/x"` is under `aliases["alias"]`, a path in `root`; anything else is from `root`. A key is the path without its extension, and names `root/<key>.luau`, `<key>.lua` or `<key>/init.luau`. Nothing reaches outside `root`. |
-| `MapResolver(sources)` | Sources in memory, by key, with names resolved the same way |
-| `ChainResolvers({...})` | Each in turn: the first that resolves a name wins, and a key loads from the first that has it |
-| `ModuleWatcher::Resolver(aliases)` | A `DirectoryResolver` whose loads the watcher records, for [hot reloading](hot-reloading.md) |
+| `Resolve` | Maps a name, asked from the chunk named `From`, to a key. Returns nothing when there is no such module. `From` is the requiring module's key, or a script's chunk name (`"luna"` for an unnamed one). |
+| `Load` | Returns a key's source, or nothing |
 
-A name that resolves to nothing fails with `module './nope' was not found from 'ui/menu'`.
+Both are required. An exception either throws becomes the script's error.
+
+The key is what the module is called everywhere: the `require` cache, `LoadedModules()`, `ReloadModule`, `UnloadModule`, `ModuleWatcher::Changed()`, error messages, and the module's chunk name, so tracebacks, the debugger and the profiler show `ui/button`.
+
+## Resolvers luna provides
+
+| Call | What it resolves |
+| --- | --- |
+| `DirectoryResolver(root[, aliases])` | Files under `root`; see below |
+| `MapResolver(sources)` | Sources held in memory, keyed by name, with names resolved as `DirectoryResolver` does |
+| `ChainResolvers({...})` | Asks each resolver in turn. The first that resolves a name wins, and a key loads from the first that has it. |
+| `ModuleWatcher::Resolver([aliases])` | A `DirectoryResolver` whose loads the watcher records, for [hot reloading](hot-reloading.md#watching-files) |
+
+### DirectoryResolver
+
+| A script writes | It means |
+| --- | --- |
+| `"./sibling"`, `"../parent/thing"` | Relative to the requiring module. A module loaded from `init.luau` counts as its folder. |
+| `"@name/rest"` | Under `aliases["name"]`, a path inside `root` |
+| `"ui/menu"` | Under `root` |
+
+A key is the module's path under `root` without its extension. It names `root/<key>.luau`, `root/<key>.lua` or `root/<key>/init.luau`, tried in that order. Names that would leave `root` resolve to nothing, as do backslashes, `:` and absolute paths. A relative name asked from a top-level script resolves against `root`.
+
+A name that resolves to nothing fails with the name and who asked:
+
+```text
+module './nope' was not found from 'ui/menu'
+```
 
 ## How it runs
 
-With a resolver installed, the global `require` is a variant that resolves the name before it reads the cache, and remembers what each name asked from each chunk resolved to. A `require` that hits the cache does not ask the resolver again. Without one, `require` is the plain function `SetModuleLoader` installs, so a state that never sets a resolver pays nothing for them.
+With a resolver installed, the global `require` is a second version that resolves the name before it looks in the cache. It remembers what each name asked from each chunk resolved to, so a `require` that hits the cache does not call the resolver again. Without a resolver, `require` is the plain version `SetModuleLoader` installs.
 
-`SetModuleResolver` and `SetModuleLoader` replace each other and keep the modules already loaded. A script that kept the old `require` in a local keeps using it.
+`SetModuleResolver` and `SetModuleLoader` replace each other and keep the modules already loaded. A script that kept the old `require` in a local keeps using that one.
 
-## Costs
+## What it costs
 
-A `require` that hits the cache costs about 220 ns through a resolver, against 70 ns for the plain `require`: one more Luau call, and a lookup of the remembered key. The benchmark gate "require of a loaded module" holds the plain one to the cost of the same lookup written in Luau.
+A state that never sets a resolver pays nothing: its `require` is the plain one. Through a resolver, a `require` that hits the cache costs about 220 ns, against 70 ns for the plain `require`, for one more Luau call and a lookup of the remembered key.
 
 ---
 
-[← Previous: Hot reloading](hot-reloading.md) · [Documentation index](README.md) · [Next: Signals and delegates →](signals-and-delegates.md)
+[← Previous: Modules](modules.md) · [Documentation index](README.md) · [Next: Hot reloading →](hot-reloading.md)

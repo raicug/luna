@@ -32,7 +32,9 @@ struct StatePoolOptions {
 };
 
 // Safe to use from several threads: each lease is one state, used by one
-// thread at a time, and Acquire and a lease's return are guarded.
+// thread at a time, and Acquire and a lease's return are guarded. Setup and
+// OnRelease run on the thread that acquires or returns, outside the guard, so
+// with leases on several threads they can run at the same time.
 class StatePool {
 public:
   // A state on loan. Destroying the lease, or Release(), gives it back.

@@ -1,17 +1,16 @@
 # Setup
 
-Luna is a static library built with CMake. It needs Luau, which it fetches for you or takes from a copy you already have.
+luna is a static library built with CMake. It needs Luau, which the build fetches for you or takes from a copy you already have. This page covers adding luna to a project, the build options, and the ways to ship it.
 
 ## Requirements
 
 | Requirement | Version |
 | --- | --- |
 | CMake | 3.20 or newer |
-| Compiler | A C++20 compiler. CI tests MSVC (Visual Studio 2022) on Windows, and GCC and Clang on Linux. macOS is not tested. |
-| Git | Needed by the first configure, unless you point at a local Luau tree |
-| Network | The first configure fetches Luau `0.730`, unless you point at a local tree |
+| Compiler | C++20. CI builds and tests MSVC (Visual Studio 2022) on Windows, and GCC and Clang on Linux. macOS is not tested. |
+| Git and network | Needed the first time you configure, to fetch Luau `0.730`. Not needed if you point the build at a local Luau tree. |
 
-## Add Luna with FetchContent
+## Adding luna with FetchContent
 
 ```cmake
 include(FetchContent)
@@ -19,7 +18,7 @@ include(FetchContent)
 FetchContent_Declare(
   luna
   GIT_REPOSITORY https://github.com/raicug/luna.git
-  GIT_TAG v0.5.0        # a release tag; see the Releases page for the newest
+  GIT_TAG v0.5.0
   GIT_SHALLOW TRUE
 )
 set(LUNA_BUILD_TESTING OFF CACHE BOOL "" FORCE)
@@ -31,30 +30,32 @@ FetchContent_MakeAvailable(luna)
 target_link_libraries(my_app PRIVATE luna::luna)
 ```
 
-Pin a release tag rather than `main`: a release is a version CI has built and tested on every supported compiler, and `main` can change under you between configures. Luna fetches Luau itself during the same configure, so this is the only dependency you declare.
+Pin a release tag rather than `main`. A release has been built and tested on every supported compiler; `main` can change between two configures. luna fetches Luau during the same configure, so luna is the only dependency you declare.
 
-To skip building luna at all, download a release archive instead and use the bundled library described in [One library and one include directory](#one-library-and-one-include-directory).
-
-## Add Luna from a local copy
+## Adding luna from a local copy
 
 ```cmake
 add_subdirectory(external/luna)
 target_link_libraries(my_app PRIVATE luna::luna)
 ```
 
-Link your target to `luna::luna` and nothing else. The Luau include directories reach you through the `luna` target as `SYSTEM` includes, so Luna's own headers can compile, while your code never names a Luau type.
+Link to `luna::luna` and nothing else. Luau's include directories come through the `luna` target as `SYSTEM` includes. luna's headers need them, but your code never has to name a Luau type.
 
 ## Build options
 
-| Option | Default | Effect |
+| Option | Default | Meaning |
 | --- | --- | --- |
 | `LUNA_BUILD_TESTING` | `ON` | Builds `luna_tests` and `luna_boundary` and registers them with CTest |
-| `LUNA_BUILD_APP` | `ON` | Builds `LunaApp`, the smoke consumer |
-| `LUNA_BUILD_BENCH` | `ON` | Builds `LunaBench`, the performance gates |
-| `LUNA_BUILD_DEMO` | `ON` on Windows, `OFF` elsewhere | Builds `LunaDemo` and `LunaDemoSelfTest`; needs Dear ImGui |
+| `LUNA_BUILD_APP` | `ON` | Builds `LunaApp`, the smallest example program |
+| `LUNA_BUILD_BENCH` | `ON` | Builds `LunaBench`, the benchmarks |
+| `LUNA_BUILD_DEMO` | `ON` on Windows, `OFF` elsewhere | Builds `LunaDemo` and `LunaDemoSelfTest`. Needs Dear ImGui. |
 | `LUNA_LUAU_VERSION` | `0.730` | The Luau tag to fetch |
-| `LUNA_LUAU_SOURCE` | empty | An existing Luau source tree to use instead of fetching |
-| `LUNA_IMGUI_SOURCE` | empty | An existing Dear ImGui checkout, to build the demo offline |
+| `LUNA_LUAU_SOURCE` | empty | A Luau source tree to use instead of fetching one |
+| `LUNA_IMGUI_SOURCE` | empty | A Dear ImGui checkout, to build the demo offline |
+| `LUNA_INSTALL` | `ON` when luna is the top-level project | Adds the install rules |
+| `LUNA_BUNDLE_LUAU` | `ON` | Also builds `luna_bundled`, luna and Luau in one static library |
+| `LUNA_ENABLE_LTO` | `OFF` | Link-time optimisation for luna and Luau, outside Debug |
+| `LUNA_SANITIZE` | empty | `address`, `undefined` or `thread` |
 
 ## Building offline
 
@@ -66,37 +67,42 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
   -DLUNA_IMGUI_SOURCE="C:/deps/imgui"
 ```
 
-`LUNA_LUAU_SOURCE` must contain Luau's own `CMakeLists.txt`. The value is stored in the build directory's `CMakeCache.txt`, so it outlives the checkout it points at: if that tree moves or is deleted, configure stops and says so. Pass `-DLUNA_LUAU_SOURCE=` (empty) to go back to fetching Luau, or point it at the new location. `LUNA_IMGUI_SOURCE` works the same way. Luna builds it as a subdirectory, with its CLI, tests and web targets switched off, and requires `Luau.VM` and `Luau.Compiler` to be static libraries.
+`LUNA_LUAU_SOURCE` must hold Luau's own `CMakeLists.txt`. luna adds it as a subdirectory with Luau's CLI, tests and web targets turned off, and needs `Luau.VM` and `Luau.Compiler` to be static libraries.
 
-## What you get
+The path is saved in the build directory's `CMakeCache.txt`. If the tree moves or is deleted, configure stops and says so. Pass `-DLUNA_LUAU_SOURCE=` with no value to go back to fetching. `LUNA_IMGUI_SOURCE` works the same way.
+
+## Targets
 
 | Target | Kind | Purpose |
 | --- | --- | --- |
-| `luna` / `luna::luna` | static library | The library |
-| `luna_tests` | executable | Behavioural tests |
+| `luna`, alias `luna::luna` | static library | The library |
+| `luna_bundled` | static library | luna and Luau merged, for programs built without CMake |
+| `luna_tests` | executable | The behaviour tests |
 | `luna_boundary` | executable | Compiles every public header on its own |
-| `LunaApp` | executable | Smallest complete consumer |
-| `LunaBench` | executable | Benchmarks with pass/fail gates |
-| `LunaDemo` | Win32 executable | Interactive ImGui host |
-| `LunaDemoSelfTest` | executable | The demo's harness with no window, run by CTest |
+| `LunaApp` | executable | The smallest complete program |
+| `LunaBench` | executable | Benchmarks with pass and fail limits |
+| `LunaDemo` | Windows executable | An interactive ImGui host |
+| `LunaDemoSelfTest` | executable | The demo's harness without a window, run by CTest |
 
-## Installing and sanitizers
+## Installing
 
-`cmake --install build` installs the library, headers and a `luna` package. Luau is not installed with it: add Luau to your build first (`FetchContent_MakeAvailable` or `add_subdirectory`) so `Luau.VM` and `Luau.Compiler` exist, then `find_package(luna REQUIRED)` and link `luna::luna`. `tests/package` is a working example and CI builds it. Set `-DLUNA_INSTALL=OFF` to skip the install rules.
-
-`-DLUNA_SANITIZE=address,undefined` (or `thread`) instruments the whole build on GCC and Clang. MSVC accepts `address` only. The benchmark test is not registered under a sanitizer.
-
-`-DLUNA_ENABLE_LTO=ON` builds luna and Luau with link-time optimisation in non-Debug configurations, which lets the compiler inline Luau's API into luna's call paths: a bound method call drops from about 61 ns to 43 ns. It is off by default because an archive built this way only links with the same compiler that made it. Use it when luna is built from source as part of your program, not for a library you hand to other builds.
+`cmake --install build` installs the library, the headers and a CMake package named `luna`. Luau is not installed with it. To use the package, add Luau to your build first (with `FetchContent_MakeAvailable` or `add_subdirectory`) so that `Luau.VM` and `Luau.Compiler` exist, then call `find_package(luna REQUIRED)` and link `luna::luna`. `tests/package` is a working example, and CI builds it.
 
 ## One library and one include directory
 
-`LUNA_BUNDLE_LUAU` (on by default) also produces `luna_bundled.lib` (`libluna_bundled.a` elsewhere): luna and the Luau libraries it needs merged into a single static library. `cmake --install` puts it in `lib/` and the three Luau headers luna's headers include (`lua.h`, `lualib.h`, `luaconf.h`) beside luna's in `include/`. A project then needs no Luau checkout and no CMake package:
+With `LUNA_BUNDLE_LUAU` on (the default), the build also makes `luna_bundled.lib` (`libluna_bundled.a` on Linux): luna and the Luau libraries it uses, merged. `cmake --install` puts it in `lib/`, and puts the three Luau headers that luna's headers include (`lua.h`, `lualib.h`, `luaconf.h`) next to luna's in `include/`. A program can then be built with no Luau checkout and no CMake:
 
 ```powershell
 cl /std:c++20 /EHsc /MD /I<prefix>\include main.cpp /link <prefix>\lib\luna_bundled.lib
 ```
 
-The release archives are laid out this way. Build the library in the same configuration as your program (Release with `/MD`, for example), since a static library carries its runtime choice with it.
+The release archives are laid out this way. Build the library in the same configuration as your program (Release with `/MD`, for example), because a static library carries its runtime library choice with it.
+
+## Sanitizers and link-time optimisation
+
+`-DLUNA_SANITIZE=address,undefined` or `-DLUNA_SANITIZE=thread` instruments the whole build with GCC or Clang. MSVC supports `address` only. Under a sanitizer the benchmark is not registered with CTest.
+
+`-DLUNA_ENABLE_LTO=ON` lets the compiler inline Luau's API into luna's call paths. A bound method call drops from about 56 ns to 43 ns. It is off by default because a library built this way only links with the compiler that built it. Use it when luna is built from source as part of your program, not for a library you hand to other builds.
 
 ---
 

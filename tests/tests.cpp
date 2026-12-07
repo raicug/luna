@@ -4095,7 +4095,8 @@ void TestStatePool() {
     (void)luna::RegisterTaskLibrary(State.Bindings());
     (void)State.SetModuleResolver(luna::MapResolver(Sources));
   };
-  int Released = 0;
+  // Leases come back on several threads at once below, so this is atomic.
+  std::atomic<int> Released{0};
   Options.OnRelease = [&Released](luna::State &) { ++Released; };
   Options.MaxIdle = 1;
   luna::StatePool Pool(Options);

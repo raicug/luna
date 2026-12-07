@@ -1,18 +1,6 @@
 # Classes and userdata
 
-`RegisterClass<T>` exposes a C++ class as typed userdata. A class is described to luna; it is never discovered.
-
-## Making a type bindable
-
-One line, at global scope, before the type is used:
-
-```cpp
-template <> struct luna::RegisteredClassTrait<Sprite> : std::true_type {};
-```
-
-The older `luna::detail::RegisteredClassTrait` works too. This is what lets a parameter or return of type `Sprite`, `Sprite &`, `Sprite *` or `std::shared_ptr<Sprite>` compile. Without it the signature is refused with a `static_assert`.
-
-## A class
+`RegisterClass<T>` exposes a C++ class to scripts as typed userdata, with methods, properties, fields, operators and static functions. This page covers how a class is described, the operators, the order classes must be registered in, who owns an instance, inheritance, and what scripts cannot change.
 
 ```cpp
 luna::ClassBuilder<Sprite> sprites = studio.RegisterClass<Sprite>("Sprite");
@@ -35,28 +23,39 @@ s.Width = 7
 print(s:Area(), s.Height, tostring(s), Studio.Sprite.Max)
 ```
 
-### ClassBuilder
+## Making a type bindable
 
-| Method | Meaning |
+A class has to opt in, with one line at global scope before it is used:
+
+```cpp
+template <> struct luna::RegisteredClassTrait<Sprite> : std::true_type {};
+```
+
+This is what lets a parameter or return of type `Sprite`, `Sprite &`, `Sprite *` or `std::shared_ptr<Sprite>` compile. Without it, such a signature stops the build with a `static_assert`. The older spelling `luna::detail::RegisteredClassTrait` works too.
+
+## The class builder
+
+| Call | What it does |
 | --- | --- |
-| `Factory(name, callable)` | A function on the class table that returns an instance (`Sprite.new(...)`) |
-| `StaticMethod(name, callable)` | A function on the class table that takes no receiver |
-| `Method(name, callable)` | A function called with `:`. The **first parameter is the receiver** and is not counted in the script's arguments. A member-function pointer works. |
-| `Property(name, getter)` | Read-only |
-| `Property(name, getter, setter)` | Read-write |
-| `Property(name, getter, setter, PropertyPolicy::Notify(hook))` | Read-write, with a hook run after each successful write |
+| `Factory(name, callable)` | A function on the class table that returns an instance, such as `Sprite.new(...)` |
+| `StaticMethod(name, callable)` | A function on the class table with no receiver |
+| `Method(name, callable)` | A function called with `:`. Its first parameter is the receiver, which the script does not count as an argument. A member function pointer works. |
+| `Property(name, getter)` | A read-only property |
+| `Property(name, getter, setter)` | A read-write property |
+| `Property(name, getter, setter, PropertyPolicy::Notify(hook))` | A read-write property with a hook run after each successful write |
 | `Field(name, &T::member)` | Read-write access to a data member, by value |
-| `Field(name, &T::member, PropertyPolicy::Notify(hook))` | Read-write, with a hook run after each successful write |
+| `Field(name, &T::member, PropertyPolicy::Notify(hook))` | The same, with a write hook |
 | `ReadOnlyField(name, &T::member)` | Read-only access to a data member |
-| `Operator(op, callable)` | A metamethod |
-| `Constant(name, OwnedValue)` | An immutable value on the class table |
+| `Operator(op, callable)` | A metamethod; see [Operators](#operators) |
+| `Constant(name, value)` | A value on the class table |
 | `TypeName(name)` | What `typeof` reports, when it should not be the class name |
-| `BaseOf<B>(baseName)` | Inherit from an already-registered base |
-| `BorrowedFrom(handle)` | Tie borrowed instances to a `LifetimeHandle` |
-| `Commit()` | Publish this class, and nothing else staged on its namespace |
-| `Stage()` | Hand this class to its namespace, so the namespace's `Commit()` publishes it with everything else, as one batch. See [Who publishes what](namespaces-constants-and-enums.md#who-publishes-what) |
+| `BaseOf<B>(baseName)` | Inherits from a registered base class |
+| `BorrowedFrom(handle)` | Ties borrowed instances to a `LifetimeHandle`; see [Ownership](#ownership) |
+| `Interned()` | One instance per native object; see [Object handles](object-handles.md#interned-classes) |
+| `Commit()` | Publishes this class, and nothing else staged on its namespace |
+| `Stage()` | Hands this class to its namespace, to be published with the rest of the batch |
 
-Everything is staged and validated before anything is linked. Methods may repeat a name (an overload set); a property or field may not share a name with a method or with another property or field, and a static function may not share one with a constant. These are refused at commit with a message that names the member.
+Everything is checked before anything is written. Methods may share a name, which makes an overload set. A property or field may not share a name with a method or with another property or field, and a static function may not share one with a constant. Breaking these rules fails the commit with a message naming the member.
 
 ### Write hooks
 
@@ -64,106 +63,98 @@ Everything is staged and validated before anything is linked. Methods may repeat
 sprites.Property("Width", getter, setter,
                  luna::PropertyPolicy::Notify(
                      [](Sprite &self, std::string_view name) { redraw(self); }));
-```
 
-The hook runs after the setter succeeded, with the receiver and the property name. A setter that throws does not run it.
-
-A plain data member takes the same policy, with no getter or setter to write:
-
-```cpp
 sprites.Field("Visible", &Sprite::Visible,
               luna::PropertyPolicy::Notify(
                   [](Sprite &self, std::string_view) { redraw(self); }))
-    .ReadOnlyField("Id", &Sprite::Id);   // `s.Id = 2` is an error
+    .ReadOnlyField("Id", &Sprite::Id);   // s.Id = 2 is an error
 ```
+
+The hook runs after the setter succeeds, with the object and the property's name. If the setter throws, the hook does not run.
 
 ## Operators
 
-| `ClassOperator` | Luau metamethod | Callable shape |
+| `ClassOperator` | Metamethod | Callable shape |
 | --- | --- | --- |
-| `Add`, `Subtract`, `Multiply`, `Divide`, `Modulo`, `Power` | `__add` ... `__pow` | `(const T &, const T &) -> R` |
+| `Add`, `Subtract`, `Multiply`, `Divide`, `Modulo`, `Power` | `__add` to `__pow` | `(const T &, const T &) -> R` |
 | `UnaryMinus` | `__unm` | `(const T &) -> R` |
 | `Equal`, `Less`, `LessOrEqual` | `__eq`, `__lt`, `__le` | `(const T &, const T &) -> bool` |
 | `Concatenate` | `__concat` | `(const T &, ...) -> R` |
 | `Length` | `__len` | `(const T &) -> number` |
 | `ToText` | `__tostring` | `(const T &) -> std::string` |
 | `Call` | `__call` | `(const T &, ...) -> R` |
-| `Iterate` | `__iter` | `(const T &, int control) -> value`; `nil` ends the loop |
+| `Iterate` | `__iter` | `(const T &, int control) -> value`; returning nothing ends the loop |
 | `Index` | `__index` fallback | `(const T &, key) -> value`, for keys that are not members |
-| `NewIndex` | `__newindex` fallback | `(T &, key, value)` |
+| `NewIndex` | `__newindex` fallback | `(T &, key, value)`, for keys that are not members |
 
-`Index` and `NewIndex` only answer keys that are **not** members: a declared property still wins.
+`Index` and `NewIndex` only answer keys that are not members. A declared property always wins.
 
 ### Iteration
 
-`Iterate` makes the class usable in a generic `for`. The step function receives a zero-based control index and returns the value, or `nil` to stop:
+`Iterate` makes an instance usable in a generic `for`. The step function gets a control index counting from zero, and returns the next value, or nothing to stop:
 
 ```cpp
 bags.Operator(luna::ClassOperator::Iterate,
               [](const Bag &self, int control) -> std::optional<double> {
-                if (control >= self.Count()) return std::nullopt;
+                if (control >= self.Count())
+                  return std::nullopt;
                 return self.At(control);
               });
 ```
 
 ```lua
-for index, value in bag do print(index, value) end   -- 1, a / 2, b / ...
+for index, value in bag do print(index, value) end   -- 1 a, 2 b, ...
 ```
 
 The loop's first variable counts from 1.
 
 ## Registration order
 
-A callable whose signature mentions a class must be registered **after** that class, or in the **same commit**:
+A function whose signature mentions a class has to be registered after that class, or in the same commit:
 
 ```cpp
-registry.RegisterFunction("early", [](Sprite &s) { return s.Width; });
-// refused: 'early' takes a class that is not registered; register the class first,
-// or in the same commit
+registry.Register("early", [](Sprite &s) { return s.Width; });
+// refused: 'early' takes a class that is not registered; register the class
+// first, or in the same commit
 ```
 
-To put them in the same commit, stage the class into the namespace (or a `registry.BeginBatch()`) that holds the callable, and commit that:
+To put them in the same commit, stage the class into the namespace (or `registry.BeginBatch()`) that holds the function:
 
 ```cpp
 luna::NamespaceBuilder batch = registry.BeginBatch();
 batch.RegisterFunction("early", [](Sprite &s) { return s.Width; });
 luna::ClassBuilder<Sprite> sprites = batch.RegisterClass<Sprite>("Sprite");
 sprites.Factory("new", [] { return Sprite{}; }).Stage();
-batch.Commit();   // early and Sprite arrive together
+batch.Commit();
 ```
 
-The reason is that a parameter check is resolved to the class's id when the callable is linked. luna refuses the registration rather than guess, because an unresolved class would accept any instance. The same rule covers classes inside containers: `std::vector<Sprite>` counts.
-
-At runtime a class-typed position that somehow has no class refuses every instance.
+The rule exists because each class-typed parameter is resolved to its class when the function is linked. A class that is not there yet would leave the parameter accepting any instance, so luna refuses the registration instead. Classes inside containers count: `std::vector<Sprite>` needs `Sprite` too.
 
 ## Ownership
 
-An instance is one of three things, chosen by how it entered Lua:
+How an instance entered the script decides who owns its object:
 
-| Model | Created by | Meaning |
+| Model | Made by | Meaning |
 | --- | --- | --- |
-| **Lua-owned** | A callable returning `T` by value, `Factory`, `OwnedValue::Instance<T>(value)` | The script owns a copy. It is destroyed with the userdata. |
-| **Shared** | A callable returning `std::shared_ptr<T>` | The script holds a reference to a shared object. |
-| **Borrowed** | A callable returning `T *` or `T &`, or `RegisterValue` with `Borrowed(handle)` | The script holds a pointer the host owns. |
+| Owned by the script | returning `T` by value, `Factory`, `OwnedValue::Instance<T>(value)` | The script owns a copy, destroyed with the userdata. A move-only type is moved in. |
+| Shared | returning `std::shared_ptr<T>` | The script holds a reference to a shared object |
+| Borrowed | returning `T *` or `T &`, `RegisterValue` with `Borrowed(handle)` | The script holds a pointer to an object the host owns |
 
-A borrowed pointer is the risky one: the host may destroy the object while a script still holds it. Tie it to a handle:
+A borrowed pointer is the risky one: the host can destroy the object while a script still holds it. Tie the class to a handle:
 
 ```cpp
 luna::LifetimeHandle lifetime;
 sprites.BorrowedFrom(lifetime);
-
 sprites.Factory("pick", []() -> Sprite * { return &globalSprite; });
 // ...
-lifetime.Invalidate();   // before destroying globalSprite
+lifetime.Invalidate();   // before globalSprite is destroyed
 ```
 
-After `Invalidate()`, a script that kept the instance gets `the instance is no longer available` on any read, write or call. Without `BorrowedFrom`, a borrowed instance is never invalidated, so use a handle whenever the pointer's lifetime is not the state's.
+After `Invalidate()`, a script that kept the instance gets `the instance is no longer available` on any read, write or call. Without `BorrowedFrom`, a borrowed instance is never invalidated, so use a handle whenever the object can die before the state. `RegisterValue(..., Borrowed(handle))` ties one published instance to a handle instead of the whole class.
 
-`RegisterValue(..., Borrowed(handle))` attaches the handle to that one published instance instead.
+`BorrowedFrom` covers a whole class with one handle. To revoke one object at a time, return a [`Handle<T>`](object-handles.md).
 
-A `T &` return is borrowed too: the script gets the host's object, and a write reaches it. (A reference return used to be copied; it is not any more.)
-
-To revoke one borrowed object rather than a whole class, or to give a script one instance per object, see [Object handles](object-handles.md).
+A `T &` return is borrowed too, so writes through it reach the host's object.
 
 ## Inheritance
 
@@ -181,30 +172,29 @@ players.BaseOf<Entity>("Studio.Entity");
 players.Commit();
 ```
 
-- The base must already be registered, and is named by its **registered** name (`"Studio.Entity"`). A base declared later in the same commit is refused, as is a base whose C++ type does not match `B`.
-- The derived class gets the base's methods, properties and fields, and its own definitions win.
-- A derived instance can be passed wherever the base is expected. luna adjusts the pointer by the base's offset, so a base that is not at offset zero (multiple inheritance) works.
-- Every instance answers `obj:IsA("Name")`, which walks the base chain. A bare name or the registered name both match.
-- Operators are inherited too, except `__index`, `__newindex` and `__type`.
-- Members added to a base *after* a derived class is committed do not reach the derived class.
+- The base has to be registered already, and is named by its registered name (`"Studio.Entity"`). A base later in the same commit is refused, and so is one whose C++ type is not `B`.
+- The derived class gets the base's methods, properties, fields and operators. Its own definitions win. `__index`, `__newindex` and `__type` are not copied.
+- A derived instance can be passed where the base is expected. luna adjusts the pointer by the base's offset, so a base that is not first (multiple inheritance) works.
+- Every instance answers `obj:IsA("Name")`, which walks the base chain. Both the short name and the registered name match.
+- Members added to a base after the derived class was committed do not reach the derived class.
 
-## Re-registering a class
+## Registering a class again
 
-Registering the same name for the **same C++ type** again extends the class: new members are added, and existing operators are kept. Registering a **different** type under a name that is taken is refused (`already registered for a different type`). A second *name* for the same type becomes an alias of the first.
+Registering the same name for the same C++ type again extends the class: new members are added, and existing ones are kept. Registering a different type under a name that is taken fails with `already registered for a different type`. Registering the same type under a second name makes that name an alias, and `IsA` answers to both.
 
-## What a script can and cannot change
+## What scripts cannot change
 
-A script cannot rewrite what the host registered:
+Scripts cannot rewrite what the host registered:
 
-- `getmetatable(instance)` returns the string `The metatable is locked`;
-- the class table (`Studio.Sprite`) and every table behind it are read-only: `Studio.Sprite.new = nil` and `Studio.Sprite.extra = 1` are errors;
+- `getmetatable(instance)` returns the string `The metatable is locked`, never the table;
+- the class table (`Studio.Sprite`) and the tables behind it are read-only, so `Studio.Sprite.new = nil` is an error;
 - enum tables and enumerators are read-only.
 
-The host can still extend a class in a later commit. luna lifts the lock while it writes and puts it back afterwards.
+The host can still extend a class in a later commit. luna lifts the lock while it writes and puts it back after.
 
 ## Missing members
 
-Reading a member a class does not have gives `nil`. With `StateOptions::StrictMembers` it raises `Wdith is not a valid member of Sprite`, so a misspelt name fails where it is written. Writing to something that is not a writable member is always an error.
+Reading a member the class does not have gives `nil`. With `StateOptions::StrictMembers` it raises `Wdith is not a valid member of Sprite`, so a misspelt name fails where it is written. Writing to anything that is not a writable member is always an error.
 
 ---
 

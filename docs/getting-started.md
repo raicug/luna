@@ -1,8 +1,8 @@
 # Getting started
 
-Build the repository, run its tests, then write two programs: a function, and a class with a namespace, an enum and a script that waits.
+This page builds the repository, runs its tests, and walks through two programs: one that registers a function, and one with a namespace, an enum, a class and a script that waits.
 
-## Build and test
+## Building and testing
 
 ```powershell
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -10,10 +10,11 @@ cmake --build build
 ctest --test-dir build
 ```
 
-CTest runs `luna_tests`, `luna_boundary` and `luna_demo` (the demo's headless self-test). In Release builds it also runs `luna_bench`, which exits non-zero when a performance gate fails and writes `bench-results.json` into the build directory. To run the benchmarks by hand (`--json <path>` writes the results):
+CTest runs `luna_tests`, `luna_boundary` and `luna_demo` (the demo's self-test without a window). In a Release build it also runs `luna_bench`, which fails when a benchmark goes over its limit and writes `bench-results.json` into the build directory. To run the benchmarks yourself:
 
 ```powershell
 .\build\LunaBench.exe
+.\build\LunaBench.exe --json results.json
 ```
 
 ## A first program
@@ -28,19 +29,25 @@ int main() {
 
   const luna::RegistrationResult registered = state.Bindings().Register(
       "Add", [](double a, double b) { return a + b; });
-  if (!registered.IsSuccess())
+  if (!registered)
     return 1;
 
   const luna::ExecutionResult ran = state.Execute("assert(Add(20, 22) == 42)");
-  return ran.IsSuccess() ? 0 : 1;
+  return ran ? 0 : 1;
 }
 ```
 
-Link the program to `luna::luna` and nothing else. The standard Luau libraries (`assert`, `math`, `string`, `table`, `bit32`, `buffer` and so on) are open in every new state.
+Link the program to `luna::luna`. A new state has Luau's standard libraries open: `assert`, `math`, `string`, `table`, `coroutine`, `bit32`, `buffer`, `utf8`, `os` and the rest.
 
-## A larger one
+What happens here:
 
-A namespace with a constant, an enum and a class, and a script that waits.
+1. `luna::State` makes a Luau VM. `IsReady()` is false only if it could not be made.
+2. `Bindings()` returns the `BindingRegistry` every registration goes through. `Register` reads the lambda's signature, checks it, and publishes `Add` as a global function. It returns a result instead of throwing.
+3. `Execute` compiles the source and runs it to the end. A failure comes back in the `ExecutionResult`, with the chunk name and line.
+
+## A larger program
+
+A namespace with a constant, an enum, a class with a property and a write hook, and a script that waits.
 
 ```cpp
 #include <luna/luna.hpp>
@@ -59,7 +66,7 @@ struct Sprite {
   }
 };
 
-// One line, at global scope, makes a type bindable.
+// Makes Sprite usable as a parameter or return type. One line, at global scope.
 template <> struct luna::RegisteredClassTrait<Sprite> : std::true_type {};
 
 enum class Channel : int { Debug = 10, Info = 20 };
@@ -90,21 +97,21 @@ int main() {
     std::printf("%s\n", committed.Message().c_str());
     return 1;
   }
-  studio.Commit();   // the rest of the namespace: the Version constant
+  studio.Commit();   // the Version constant
 
-  registry.RegisterFunction("wait", [](double seconds) { luna::Suspend(seconds); });
-  registry.RegisterFunction("print", [](luna::ArgumentPack args) {
+  luna::RegisterTaskLibrary(registry);   // task.wait and friends
+  registry.Register("print", [](luna::ArgumentPack args) {
     for (std::size_t i = 0; i < args.Size(); ++i)
-      std::printf("%s ", std::string(args.View(i).AsString()).c_str());
+      std::printf("%s ", args.At(i).ToText().value_or("?").c_str());
     std::printf("\n");
   });
 
   const luna::ExecutionResult result = state.Execute(R"(
     local s = Studio.Sprite.new(3, 4)
     s.Width = 7
-    print(tostring(s) .. " area " .. s:Area() .. " channel " .. Studio.Channel.Default)
-    wait(0.5)
-    print("resumed")
+    print(tostring(s), "area", s:Area(), "channel", Studio.Channel.Default)
+    task.wait(0.5)
+    print("half a second later")
   )", "main.luau");
   if (!result)
     std::printf("%s\n", result.Message().c_str());   // main.luau:4: ...
@@ -112,21 +119,21 @@ int main() {
 }
 ```
 
-Things to notice:
+What to take from it:
 
-- Each builder publishes what it holds. The enum's and the class's `Commit()` publish only themselves, and `studio.Commit()` publishes what was registered on the namespace directly. To publish them all as one batch, call `Stage()` on the enum and the class instead and commit the namespace; see [Who publishes what](namespaces-constants-and-enums.md#who-publishes-what).
-- `Commit()` returns a `RegistrationResult`. It never throws, and a refused commit leaves the VM untouched. `Message()` is its error text, or empty on success. See [Errors and results](errors-and-results.md).
-- The second argument to `Execute` names the chunk in error messages.
-- `wait` calls `luna::Suspend`, which yields the running script. `Execute` drives the clock itself, so the script finishes. See [Tasks and scheduling](tasks-and-scheduling.md).
-- The `Notify` hook runs after a successful write, with the receiver and the property name.
+- Each builder publishes what it holds. The enum's `Commit()` and the class's `Commit()` publish only themselves; `studio.Commit()` publishes what was registered on the namespace itself. To publish them all as one batch, call `Stage()` on the enum and the class and commit the namespace. See [Namespaces, constants and enums](namespaces-constants-and-enums.md#who-publishes-what).
+- `Commit()` never throws. A refused commit leaves the state untouched, and `Message()` says why.
+- The second argument to `Execute` is the chunk name used in errors and tracebacks.
+- `task.wait` suspends the script without blocking a thread. `Execute` moves the scheduler's clock forward itself, so the script still finishes. A host with a frame loop uses `Spawn` and `Tick` instead; see [Tasks and scheduling](tasks-and-scheduling.md).
+- The `Notify` hook runs after each successful write to `Width`, with the object and the property name.
 
-## The smallest consumer
+## More examples
 
-`app/src/main.cpp` registers a function, a namespace, an enum, a class, a suspending function and a table-returning function, runs a script against them, and checks the results. It is the quickest way to see the whole surface in one file.
+`app/src/main.cpp` registers a function, a namespace, an enum, a class, a function that waits and one that returns a table, runs a script against them and checks the results. It is the quickest way to see most of the API in one file. `tests/tests.cpp` has a test for every behaviour these pages describe.
 
 ## Where next
 
-[State and lifetime](state-and-lifetime.md) explains what a `State` owns and how it behaves when moved or destroyed. [Registering functions](registering-functions.md) covers everything a callable can take and return.
+[State and lifetime](state-and-lifetime.md) covers what a `State` owns and what happens when it moves or goes away. [Registering functions](registering-functions.md) covers what a function can take and return.
 
 ---
 
