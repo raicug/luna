@@ -75,6 +75,20 @@ void TestConversions() {
 
 void TestSerialization() {
   {
+    const std::pair<std::string_view, double> Numbers[] = {
+        {"0", 0.0}, {"-0", -0.0}, {"1.25", 1.25},
+        {"-1.5e2", -150.0}, {"9E+3", 9000.0}, {"3e-8", 3e-8}};
+    bool Valid = true;
+    for (const auto &[Text, Expected] : Numbers) {
+      const auto Result = luna::FromJson(Text);
+      Valid = Valid && Result.IsSuccess() &&
+              Result.Value().AsNumber() == Expected;
+    }
+    Check(Valid && !luna::FromJson("1e9999").IsSuccess() &&
+              !luna::FromJson("1.25extra").IsSuccess(),
+          "JSON numbers parse portably and reject malformed or overflowed input");
+  }
+  {
     luna::SerializeOptions Limit;
     Limit.MaxEncodeBytes = 11;
     Check(!luna::Serialize(luna::OwnedValue::Number(42), Limit).IsSuccess(),

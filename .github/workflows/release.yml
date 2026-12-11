@@ -37,11 +37,11 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
             echo "existing=true" >> "$GITHUB_OUTPUT"
-            echo "build_ref=v$version" >> "$GITHUB_OUTPUT"
+            echo "build_ref=${{ github.sha }}" >> "$GITHUB_OUTPUT"
             if [ "${{ github.event_name }}" = workflow_dispatch ] ||
                git diff --name-only "${{ github.event.before }}" "${{ github.sha }}" -- .github/workflows/release.yml | grep -q .; then
               echo "publish=true" >> "$GITHUB_OUTPUT"
-              echo "Rebuilding packages for existing v$version"
+              echo "Rebuilding existing v$version assets from commit ${{ github.sha }}"
             else
               echo "publish=false" >> "$GITHUB_OUTPUT"
               echo "v$version already released, nothing to do"
@@ -93,7 +93,7 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.publish == 'true'
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - name: windows-x64
@@ -155,6 +155,9 @@ jobs:
           test -f "$name/include/lualib.h"
           test -f "$name/include/luaconf.h"
           cp LICENSE README.md "$name/"
+          printf 'Release: v%s\nSource commit: %s\n' \
+            "${{ needs.prepare.outputs.version }}" \
+            "${{ needs.prepare.outputs.build_ref }}" > "$name/BUILD_INFO.txt"
           if [ "${{ matrix.archive }}" = zip ]; then
             7z a -tzip "$name.zip" "$name" >/dev/null
           else

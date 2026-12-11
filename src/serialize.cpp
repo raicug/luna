@@ -13,7 +13,9 @@
 #include <cstring>
 #include <memory>
 #include <limits>
+#include <locale>
 #include <stdexcept>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -1030,11 +1032,20 @@ struct JsonParser {
     const char *First = Text.data() + Start;
     const char *Last = Text.data() + At;
     double Parsed = 0.0;
+#if defined(_LIBCPP_VERSION)
+    std::istringstream Input{std::string(First, Last)};
+    Input.imbue(std::locale::classic());
+    Input >> std::noskipws >> Parsed;
+    if (!Input || Input.peek() != std::char_traits<char>::eof() ||
+        !std::isfinite(Parsed))
+      return Fail("a number is malformed or out of range");
+#else
     const auto Read = std::from_chars(First, Last, Parsed,
                                     std::chars_format::general);
     if (Read.ec != std::errc{} || Read.ptr != Last ||
         !std::isfinite(Parsed))
       return Fail("a number is malformed or out of range");
+#endif
     Out = OwnedValue::Number(Parsed);
     return true;
   }
