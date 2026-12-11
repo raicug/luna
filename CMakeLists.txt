@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(Luna VERSION 0.6.0 LANGUAGES C CXX)
+project(Luna VERSION 0.7.0 LANGUAGES C CXX)
 
 # Only build the development targets by default when luna is the project.
 # PROJECT_IS_TOP_LEVEL was added in CMake 3.21.
