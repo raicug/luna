@@ -1,6 +1,6 @@
 #include "runtime.hpp"
 
-#include <luna/luna.hpp>
+#include <luna/state.hpp>
 
 #include <lua.h>
 

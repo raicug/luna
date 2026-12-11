@@ -67,7 +67,7 @@ registry.Register("load", [](std::string path) {
 });
 ```
 
-Both start one detached thread per call. For a lot of calls, settle promises from your own thread pool instead.
+Both start one detached thread per call by default. For a lot of calls, settle promises from your own thread pool, or pass an executor to `Async(work, post)`. The executor takes a `std::function<void()>` and decides where to run it; luna does not own a thread pool.
 
 ## Task handles
 

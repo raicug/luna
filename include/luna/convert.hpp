@@ -293,7 +293,10 @@ template <class A> bool NumberFits(double Value) {
     else
       return Value <= static_cast<double>(std::numeric_limits<A>::max());
   } else {
-    (void)Value;
+    if constexpr (std::is_floating_point_v<A> && sizeof(A) < sizeof(double))
+      return !std::isfinite(Value) ||
+             (Value >= static_cast<double>(std::numeric_limits<A>::lowest()) &&
+              Value <= static_cast<double>(std::numeric_limits<A>::max()));
     return true;
   }
 }
@@ -306,10 +309,13 @@ bool ReadNumber(lua_State *L, int Index, A &Out, ArgError &Error) {
     Error.Set(std::string("expected a number, got ") + LuaTypeName(L, Index));
     return false;
   }
-  if constexpr (std::is_integral_v<A>) {
+  if constexpr (std::is_integral_v<A> || std::is_floating_point_v<A>) {
     if (!NumberFits<A>(Value)) {
-      Error.Set(
-          "expected an integer, got a non-integral or out-of-range value");
+      if constexpr (std::is_integral_v<A>)
+        Error.Set(
+            "expected an integer, got a non-integral or out-of-range value");
+      else
+        Error.Set("expected a number in range for the parameter type");
       return false;
     }
   }

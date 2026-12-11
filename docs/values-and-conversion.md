@@ -91,9 +91,9 @@ return list;
 | `Table()` | an empty table |
 | `Instance<T>(value)`, `Instance<T>(std::shared_ptr<T>)` | an instance of the registered class `T` |
 | `Append(value)` | Adds to the table's sequence. Returns the table, so calls chain. |
-| `SetField(name, value)` | Adds a named field. Returns the table. |
+| `SetField(name, value)` | Adds or replaces a named field. Returns the table. |
 
-Tables are copy-on-write. Copying an `OwnedValue` is cheap, and adding to a copy leaves the original alone.
+Tables are copy-on-write. Copying an `OwnedValue` is cheap, and adding to a copy leaves the original alone. Setting the same field again replaces its value without introducing a duplicate key.
 
 ### Reading one
 

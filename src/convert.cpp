@@ -103,7 +103,7 @@ OwnedValue ReadOwned(lua_State *L, int Index, int Depth) {
             Key >= 1.0 && Key <= Length && std::floor(Key) == Key;
         if (!InSequence) {
           char Buffer[40];
-          std::snprintf(Buffer, sizeof(Buffer), "%.14g", Key);
+          std::snprintf(Buffer, sizeof(Buffer), "%.17g", Key);
           Result.SetField(Buffer, ReadOwned(L, ValueIndex, Depth + 1));
         }
       }
@@ -139,6 +139,12 @@ OwnedValue &OwnedValue::SetField(std::string_view Name, OwnedValue FieldValue) {
   if (Slot->use_count() > 1)
     *Slot = std::make_shared<OwnedTable>(**Slot);
 
+  for (OwnedTable::Entry &Entry : (*Slot)->Fields) {
+    if (Entry.Key == Name) {
+      Entry.Value = std::move(FieldValue);
+      return *this;
+    }
+  }
   (*Slot)->Fields.push_back(
       OwnedTable::Entry{std::string(Name), std::move(FieldValue)});
   return *this;

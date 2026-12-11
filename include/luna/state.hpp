@@ -130,6 +130,11 @@ struct StateOptions {
   // Called on the thread that is pumping the scheduler. It may call back into
   // the State; an exception it throws is swallowed.
   std::function<void(const TaskFailure &)> OnTaskError;
+
+  // Limits for the whole scheduler. Zero leaves the old behaviour unchanged.
+  std::size_t MaxPendingTasks = 0;
+  // Only the due tasks Tick resumes; immediate Spawn and Execute run as before.
+  std::size_t MaxResumesPerTick = 0;
 };
 
 // Returns the source of the module a script asked for with require(Name), or
@@ -361,7 +366,7 @@ public:
   // at 0, call statistics zeroed, the profiler stopped and the debugger
   // detached, then a full collection. With IsolateGlobals, the globals scripts
   // set are gone too; without it they stay. False, and nothing done, while a
-  // script is running.
+  // script is running. Also false if the reset could not be completed.
   bool Reset();
   // Refuses every later commit, SetModuleLoader and SetModuleResolver, so the
   // bindings stay what they are. A StatePool locks its states.

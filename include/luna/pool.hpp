@@ -69,7 +69,8 @@ public:
   // An idle state if there is one, else a new one, set up. An exception Setup
   // throws reaches the caller.
   [[nodiscard]] Lease Acquire();
-  // Makes states until Count are idle, so the first leases need not.
+  // Makes states until Count are idle (up to MaxIdle), so the first leases
+  // need not.
   void Prewarm(std::size_t Count);
 
   [[nodiscard]] std::size_t Idle() const;

@@ -3,10 +3,7 @@
 // Turning values into bytes and back: a compact binary form that keeps what a
 // Luau table holds (number keys, holes, nesting), and JSON.
 
-#include <luna/bound.hpp>
-#include <luna/fwd.hpp>
 #include <luna/state.hpp>
-#include <luna/value.hpp>
 
 #include <cstddef>
 #include <functional>
@@ -27,6 +24,8 @@ struct SerializeOptions {
       DecodeInstance;
   // Tables nest at most this deep.
   std::size_t MaxDepth = 64;
+  // Maximum bytes accepted by the binary decoder; zero is no limit.
+  std::size_t MaxDecodeBytes = 0;
 };
 
 // The binary form: a versioned header, then the value. Functions, threads and

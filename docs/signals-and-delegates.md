@@ -87,7 +87,7 @@ token.Disconnect();      // can be called more than once
 | `Attach(state)` | Tells the signal which state's waiters to wake |
 | `AttachedState()` | That state, or `nullptr` if none or it is gone |
 
-`Connection::Connected()` says whether a connection is still live, and `Disconnect()` can be called more than once.
+`Connection::Connected()` says whether a connection is still live, including after `Clear()` or the signal's destruction. Copies share the same connection, so disconnecting one copy also disconnects the others. `Disconnect()` can be called more than once.
 
 ### Firing
 

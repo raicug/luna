@@ -4,9 +4,6 @@
 // it waits for the promise to settle without parking a thread. The host settles
 // it from any thread.
 
-#include <luna/bound.hpp>
-#include <luna/convert.hpp>
-#include <luna/fwd.hpp>
 #include <luna/state.hpp>
 
 #include <exception>
@@ -119,17 +116,18 @@ private:
   std::shared_ptr<detail::PromiseOwner> Owner;
 };
 
-// Runs Work on a thread of its own and returns a promise of its result. An
-// exception Work throws rejects the promise with its message.
+// Runs Work through Post (a host executor taking std::function<void()>) and
+// returns a promise of its result. An exception Work throws rejects the promise
+// with its message. Without Post, the work runs on a thread of its own.
 //
 //   registry.Register("hash", [](std::string data) {
 //     return luna::Async([data] { return Sha256(data); });
 //   });
-template <class F> auto Async(F &&Work) {
+template <class F, class Submit> auto Async(F &&Work, Submit &&Post) {
   using R = std::invoke_result_t<std::decay_t<F>>;
   Promise<R> Result;
   auto Job = std::make_shared<std::decay_t<F>>(std::forward<F>(Work));
-  detail::RunDetached([Result, Job] {
+  std::forward<Submit>(Post)(std::function<void()>([Result, Job] {
     try {
       if constexpr (std::is_void_v<R>) {
         (*Job)();
@@ -142,8 +140,13 @@ template <class F> auto Async(F &&Work) {
     } catch (...) {
       Result.Reject("the work threw");
     }
-  });
+  }));
   return Result;
+}
+
+// Without a host executor, run the work on a thread of its own.
+template <class F> auto Async(F &&Work) {
+  return Async(std::forward<F>(Work), &detail::RunDetached);
 }
 
 // A promise of what a std::future (or anything with a blocking get()) delivers,

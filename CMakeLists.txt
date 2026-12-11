@@ -2,17 +2,24 @@ cmake_minimum_required(VERSION 3.20)
 
 project(Luna VERSION 0.6.0 LANGUAGES C CXX)
 
-option(LUNA_BUILD_TESTING "Build the luna test suite" ON)
-option(LUNA_BUILD_APP "Build the smoke application" ON)
-option(LUNA_BUILD_BENCH "Build the performance gates" ON)
-option(LUNA_BUNDLE_LUAU "Also produce one static library holding luna and Luau" ON)
-option(LUNA_INSTALL "Generate install and export rules" ${PROJECT_IS_TOP_LEVEL})
+# Only build the development targets by default when luna is the project.
+# PROJECT_IS_TOP_LEVEL was added in CMake 3.21.
+set(_luna_top_level OFF)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(_luna_top_level ON)
+endif()
+
+option(LUNA_BUILD_TESTING "Build the luna test suite" ${_luna_top_level})
+option(LUNA_BUILD_APP "Build the smoke application" ${_luna_top_level})
+option(LUNA_BUILD_BENCH "Build the performance gates" ${_luna_top_level})
+option(LUNA_BUNDLE_LUAU "Also produce one static library holding luna and Luau" ${_luna_top_level})
+option(LUNA_INSTALL "Generate install and export rules" ${_luna_top_level})
 set(LUNA_SANITIZE "" CACHE STRING "Sanitizers to enable, e.g. address,undefined")
 
 # The demo uses the Win32 and Direct3D 11 ImGui backends, so it only exists on
 # Windows. Everywhere else there is nothing to switch on.
 if(WIN32)
-    option(LUNA_BUILD_DEMO "Build the interactive ImGui demonstration" ON)
+    option(LUNA_BUILD_DEMO "Build the interactive ImGui demonstration" ${_luna_top_level})
 else()
     option(LUNA_BUILD_DEMO "Build the interactive ImGui demonstration" OFF)
 endif()

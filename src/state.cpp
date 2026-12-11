@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -244,6 +245,15 @@ void NoteDue(Runtime &R, double Due) noexcept {
     R.NextDue = Due;
 }
 
+const char *TaskLimit(const Runtime &R) noexcept {
+  if (R.Resetting)
+    return "the state is being reset";
+  if (R.Settings.MaxPendingTasks != 0 &&
+      R.Tasks.size() - R.DeadTasks >= R.Settings.MaxPendingTasks)
+    return "the pending task limit was reached";
+  return nullptr;
+}
+
 // Appends a task and indexes it. Returns its index.
 std::size_t AddTask(Runtime &R, Task Entry) {
   const double Due = Entry.Due;
@@ -336,8 +346,11 @@ bool CompleteSuspension(lua_State *L) {
     return false;
 
   Task *Entry = TaskOf(*R, L);
-  if (!Entry)
+  if (!Entry) {
+    if (const char *Fault = TaskLimit(*R))
+      luaL_error(L, "%s", Fault);
     Entry = Adopt(*R, L);
+  }
 
   Entry->Elapsed = Elapsed && !Key;
   Entry->Since = R->Clock;
@@ -363,30 +376,40 @@ State::State(StateOptions Options)
   if (!L)
     return;
 
-  luaL_openlibs(L);
-  if (Options.StripUnsafeLibs) {
-    // Luau's os library is clock, time, date and difftime, so it stays.
-    for (const char *Name : {"io", "package", "debug"}) {
-      lua_pushnil(L);
-      lua_setglobal(L, Name);
-    }
-  }
-
-  if (Options.Sandbox)
-    luaL_sandbox(L);
-
   Core->L = L;
   Core->World.Attach(L);
-  lua_pushcfunction(L, &detail::GuardEntry, "luna_guard");
-  Core->GuardRef = luna::detail::PinTop(L);
   lua_Callbacks *Callbacks = lua_callbacks(L);
   Callbacks->userdata = Core.get();
+  // The libraries and the guard itself allocate, so startup needs a protected
+  // call before RunGuarded is available.
+  const int Status = lua_cpcall(
+      L,
+      [](lua_State *L) -> int {
+        auto &R = *detail::RuntimeFromLua(L);
+        luaL_openlibs(L);
+        if (R.Settings.StripUnsafeLibs) {
+          // Luau's os library is clock, time, date and difftime, so it stays.
+          for (const char *Name : {"io", "package", "debug"}) {
+            lua_pushnil(L);
+            lua_setglobal(L, Name);
+          }
+        }
+        if (R.Settings.Sandbox)
+          luaL_sandbox(L);
+        lua_pushcfunction(L, &detail::GuardEntry, "luna_guard");
+        R.GuardRef = luna::detail::PinTop(L);
+        return 0;
+      },
+      nullptr);
+  if (Status != 0 ||
+      (Options.IsolateGlobals && !detail::MakeScriptEnvironment(*Core))) {
+    Core.reset();
+    return;
+  }
   // Without a budget the hook is installed on the first RequestInterrupt, so a
   // state that never asks to be stopped pays nothing at its safepoints.
   if (Options.InstructionBudget != 0)
     Callbacks->interrupt = &detail::InterruptHook;
-  if (Options.IsolateGlobals)
-    detail::MakeScriptEnvironment(*Core);
 }
 
 std::size_t State::MemoryUsed() const noexcept {
@@ -491,12 +514,23 @@ int ResumeTask(detail::Runtime &R, std::size_t Index, int Arguments = 0) {
   if (R.Tasks[Index].Resume) {
     const std::function<int(void *)> Make = std::move(R.Tasks[Index].Resume);
     R.Tasks[Index].Resume = nullptr;
-    const int Made = Make(static_cast<void *>(Co));
-    // -1 means the one value pushed is an error for the parked call to raise.
-    if (Made < 0)
+    const int Base = lua_gettop(Co);
+    try {
+      const int Made = Make(static_cast<void *>(Co));
+      // -1 means the one value pushed is an error for the parked call to raise.
+      if (Made < 0)
+        RaiseInstead = true;
+      else
+        Pushed += Made;
+    } catch (const std::exception &Thrown) {
+      lua_settop(Co, Base);
+      lua_pushstring(Co, Thrown.what());
       RaiseInstead = true;
-    else
-      Pushed += Made;
+    } catch (...) {
+      lua_settop(Co, Base);
+      lua_pushstring(Co, "the wake callback threw");
+      RaiseInstead = true;
+    }
   }
   int Status = RaiseInstead ? lua_resumeerror(Co, R.L)
                             : lua_resume(Co, R.L, Pushed);
@@ -565,18 +599,47 @@ void ReportFailure(detail::Runtime &R, std::uint64_t Task,
   }
 }
 
-void ReleaseTask(detail::Runtime &R, std::size_t Index) {
+// Cancellation must release modules owned by a coroutine suspended inside
+// require, or every later require of that module waits forever.
+void ClearLoadingForTask(detail::Runtime &R, lua_State *Co) {
+  if (R.ModuleLoadingRef == LUA_NOREF)
+    return;
+  std::string Fault;
+  (void)detail::RunGuarded(
+      R,
+      [&] {
+        lua_State *L = R.L;
+        lua_rawgeti(L, LUA_REGISTRYINDEX, R.ModuleLoadingRef);
+        const int Table = lua_gettop(L);
+        lua_pushnil(L);
+        while (lua_next(L, Table) != 0) {
+          const bool Owned =
+              lua_type(L, -1) == LUA_TTHREAD && lua_tothread(L, -1) == Co;
+          lua_pop(L, 1);
+          if (Owned) {
+            lua_pushvalue(L, -1);
+            lua_pushnil(L);
+            lua_rawset(L, Table);
+          }
+        }
+        lua_pop(L, 1);
+      },
+      Fault);
+}
+
+void ReleaseTask(detail::Runtime &R, std::size_t Index,
+                 bool Cancelled = false) {
   detail::Task &Entry = R.Tasks[Index];
   if (Entry.Dead)
     return;
+  if (Cancelled)
+    ClearLoadingForTask(R, Entry.Co);
   if (Entry.ThreadRef != LUA_NOREF)
     luna::detail::Unpin(R.L, Entry.ThreadRef);
   detail::SetWaitKey(R, Entry, nullptr);
   Entry.Resume = nullptr;
   Entry.Dead = true;
   ++R.DeadTasks;
-  if (Entry.Record)
-    detail::DropRecord(R, Index);
   if (R.Debug)
     detail::DebugForget(R, Entry.Co);
   if (Entry.Budget) {
@@ -584,6 +647,9 @@ void ReleaseTask(detail::Runtime &R, std::size_t Index) {
     if (--R.BudgetedTasks == 0)
       detail::DisarmInterruptIfIdle(R);
   }
+  // A completion callback can start tasks and grow or compact the list.
+  if (Entry.Record)
+    detail::DropRecord(R, Index);
 }
 
 // Runs every live task that is due, in list order, and recomputes NextDue on
@@ -591,10 +657,25 @@ void ReleaseTask(detail::Runtime &R, std::size_t Index) {
 // stops the walk at the tasks that existed when it began, as Tick has always
 // done. A task that becomes due during the walk, ahead of where the walk has
 // got to, still runs in it.
-void PumpDue(detail::Runtime &R, std::size_t Limit, std::size_t Skip) {
+void PumpDue(detail::Runtime &R, std::size_t Limit, std::size_t Skip,
+             std::size_t ResumeLimit = 0) {
   R.NextDue = std::numeric_limits<double>::infinity();
-  for (std::size_t Index = 0; Index < Limit && Index < R.Tasks.size();
-       ++Index) {
+  std::size_t Start = 0;
+  std::size_t Resumed = 0;
+  if (ResumeLimit != 0) {
+    Limit = std::min(Limit, R.Tasks.size());
+    const auto Next =
+        std::upper_bound(R.Tasks.begin(), R.Tasks.begin() + Limit, R.TickAfter,
+                         [](std::uint64_t Id, const detail::Task &Entry) {
+                           return Id < Entry.Id;
+                         });
+    Start = static_cast<std::size_t>(Next - R.Tasks.begin());
+  }
+  for (std::size_t Offset = 0; Offset < Limit && Offset < R.Tasks.size();
+       ++Offset) {
+    std::size_t Index = Start + Offset;
+    if (Index >= Limit)
+      Index -= Limit;
     if (R.Tasks[Index].Dead)
       continue;
     if (Index == Skip || R.Tasks[Index].Running ||
@@ -605,11 +686,18 @@ void PumpDue(detail::Runtime &R, std::size_t Limit, std::size_t Skip) {
 
     ErrorDiagnostic Failure;
     if (!PumpOnce(R, Index, Failure)) {
-      if (Failure.Category() != ErrorCategory::None)
+      const bool Failed = Failure.Category() != ErrorCategory::None;
+      if (Failed)
         ReportFailure(R, R.Tasks[Index].Id, std::move(Failure));
-      ReleaseTask(R, Index);
+      ReleaseTask(R, Index, Failed);
     } else if (!R.Tasks[Index].Dead) {
       detail::NoteDue(R, R.Tasks[Index].Due);
+    }
+    if (ResumeLimit != 0 && ++Resumed == ResumeLimit) {
+      R.TickAfter = R.Tasks[Index].Id;
+      // Some of the unvisited tasks may already be due.
+      detail::NoteDue(R, R.Clock);
+      break;
     }
   }
 }
@@ -652,7 +740,7 @@ ExecutionResult DriveToEnd(detail::Runtime &R, std::size_t Index) {
 
     const bool Alive = PumpOnce(R, Index, Failure);
     if (Failure.Category() != ErrorCategory::None) {
-      ReleaseTask(R, Index);
+      ReleaseTask(R, Index, true);
       return ExecutionResult(std::move(Failure));
     }
     if (!Alive) {
@@ -694,6 +782,11 @@ std::uint64_t StartTaskWith(lua_State *VM, StartMode Mode, double Delay,
     return 0;
 
   Runtime &R = *Core;
+  if (const char *Fault = TaskLimit(R)) {
+    if (!R.Resetting)
+      ReportFailure(R, 0, ErrorDiagnostic(ErrorCategory::Runtime, Fault));
+    return 0;
+  }
   CompactTasks(R);
   PumpScope Scope(R);
   lua_State *Co = nullptr;
@@ -729,9 +822,10 @@ std::uint64_t StartTaskWith(lua_State *VM, StartMode Mode, double Delay,
   if (Mode == StartMode::Now) {
     ErrorDiagnostic Failure;
     if (!PumpOnce(R, Index, Failure)) {
-      if (Failure.Category() != ErrorCategory::None)
+      const bool Failed = Failure.Category() != ErrorCategory::None;
+      if (Failed)
         ReportFailure(R, Id, std::move(Failure));
-      ReleaseTask(R, Index);
+      ReleaseTask(R, Index, Failed);
     }
   }
   return Id;
@@ -759,6 +853,8 @@ ExecutionResult State::ExecuteWith(std::string_view Source,
     return ExecutionResult(
         ErrorDiagnostic(ErrorCategory::Interrupted, R.StopText()));
   }
+  if (const char *Fault = detail::TaskLimit(R))
+    return ExecutionResult(ErrorDiagnostic(ErrorCategory::Runtime, Fault));
 
   CompactTasks(R);
   PumpScope Scope(R);
@@ -938,6 +1034,26 @@ bool GlobalCall(State &Owner, std::string_view Path,
         lua_xmove(L, Co, 1);
         lua_checkstack(Co, 64);
         const int Count = PushArguments(Co);
+        // A host call is not a scheduler task, but must still honour the
+        // state's instruction budget and refuse a reentrant Reset.
+        struct HostScope {
+          Runtime &R;
+          std::uint64_t Steps;
+          bool Tripped;
+          explicit HostScope(Runtime &R)
+              : R(R), Steps(R.Steps), Tripped(R.BudgetTripped) {
+            ++R.HostCalls;
+            R.Steps = R.Settings.InstructionBudget;
+            R.BudgetTripped = false;
+          }
+          ~HostScope() {
+            if (R.BudgetTripped)
+              R.ClearStop();
+            R.Steps = Steps;
+            R.BudgetTripped = Tripped;
+            --R.HostCalls;
+          }
+        } Scope{*R};
         if (lua_pcall(Co, Count, Results, 0) != 0) {
           const bool Stopped = R->Stop.load(std::memory_order_acquire);
           Raised = MakeError(Co, Stopped ? ErrorCategory::Interrupted
@@ -1168,13 +1284,24 @@ ResolveModuleFile(const std::filesystem::path &Root, std::string_view Name) {
     Name.remove_prefix(2);
   if (!IsSafeModulePath(Name))
     return std::nullopt;
-  const std::filesystem::path Base = Root / std::filesystem::path(Name);
+  std::error_code Fault;
+  const std::filesystem::path CanonicalRoot =
+      std::filesystem::canonical(Root, Fault);
+  if (Fault)
+    return std::nullopt;
+
+  const std::filesystem::path Base = CanonicalRoot / std::filesystem::path(Name);
   for (const std::filesystem::path &Candidate :
        {std::filesystem::path(Base).concat(".luau"),
         std::filesystem::path(Base).concat(".lua"), Base / "init.luau"}) {
-    std::error_code Ignored;
-    if (std::filesystem::is_regular_file(Candidate, Ignored))
-      return Candidate;
+    const std::filesystem::path File =
+        std::filesystem::canonical(Candidate, Fault);
+    if (Fault || !std::filesystem::is_regular_file(File, Fault))
+      continue;
+    const auto Common = std::mismatch(CanonicalRoot.begin(), CanonicalRoot.end(),
+                                      File.begin(), File.end());
+    if (Common.first == CanonicalRoot.end())
+      return File;
   }
   return std::nullopt;
 }
@@ -1377,6 +1504,15 @@ std::uint64_t State::SpawnWith(std::string_view Source, std::string_view Name,
     return 0;
 
   detail::Runtime &R = *Core;
+  if (const char *Fault = detail::TaskLimit(R)) {
+    ErrorDiagnostic Failed(ErrorCategory::Runtime, Fault);
+    if (Record)
+      detail::TaskRecord::Settle(Record, TaskStatus::Failed, Failed,
+                                 ValuePack());
+    if (!R.Resetting)
+      ReportFailure(R, 0, std::move(Failed));
+    return 0;
+  }
   CompactTasks(R);
   PumpScope Scope(R);
   lua_State *Co = nullptr;
@@ -1435,9 +1571,10 @@ std::uint64_t State::SpawnWith(std::string_view Source, std::string_view Name,
   const std::size_t Index = detail::AddTask(R, std::move(Entry));
   ErrorDiagnostic Failure;
   if (!PumpOnce(R, Index, Failure)) {
-    if (Failure.Category() != ErrorCategory::None)
+    const bool Failed = Failure.Category() != ErrorCategory::None;
+    if (Failed)
       ReportFailure(R, Id, std::move(Failure));
-    ReleaseTask(R, Index);
+    ReleaseTask(R, Index, Failed);
   }
 
   return Id;
@@ -1448,6 +1585,8 @@ void State::Tick(double DeltaSeconds) {
     return;
 
   detail::Runtime &R = *Core;
+  if (R.Resetting || !std::isfinite(DeltaSeconds))
+    return;
   if (DeltaSeconds > 0.0)
     R.Clock += DeltaSeconds;
 
@@ -1455,7 +1594,8 @@ void State::Tick(double DeltaSeconds) {
   // Nothing is due before NextDue, so a tick ahead of it has nothing to run.
   if (R.NextDue <= R.Clock) {
     PumpScope Scope(R);
-    PumpDue(R, R.Tasks.size(), std::numeric_limits<std::size_t>::max());
+    PumpDue(R, R.Tasks.size(), std::numeric_limits<std::size_t>::max(),
+            R.Settings.MaxResumesPerTick);
   }
 
   CompactTasks(R);
@@ -1471,9 +1611,11 @@ bool State::Cancel(std::uint64_t Handle) {
                        [](const detail::Task &Entry, std::uint64_t Id) {
                          return Entry.Id < Id;
                        });
-  if (Found == R.Tasks.end() || Found->Id != Handle || Found->Dead)
+  if (Found == R.Tasks.end() || Found->Id != Handle || Found->Dead ||
+      Found->Running)
     return false;
-  ReleaseTask(R, static_cast<std::size_t>(Found - R.Tasks.begin()));
+  ReleaseTask(R, static_cast<std::size_t>(Found - R.Tasks.begin()),
+              true);
   return true;
 }
 
@@ -1666,6 +1808,8 @@ Chunk::Run(const ValuePack &Arguments,
   if (R.Stop.load(std::memory_order_acquire))
     return ExecutionResult(
         ErrorDiagnostic(ErrorCategory::Interrupted, R.StopText()));
+  if (const char *Fault = detail::TaskLimit(R))
+    return ExecutionResult(ErrorDiagnostic(ErrorCategory::Runtime, Fault));
 
   CompactTasks(R);
   PumpScope Scope(R);
@@ -1714,7 +1858,7 @@ Chunk::Run(const ValuePack &Arguments,
   ErrorDiagnostic Failure;
   const bool Alive = PumpOnce(R, Index, Failure, Pushed);
   if (Failure.Category() != ErrorCategory::None) {
-    ReleaseTask(R, Index);
+    ReleaseTask(R, Index, true);
     return ExecutionResult(std::move(Failure));
   }
   if (!Alive)
@@ -1817,14 +1961,24 @@ std::uint64_t TaskHandle::Id() const noexcept {
 }
 
 TaskStatus TaskHandle::Status() const noexcept {
-  return Record ? Record->Status.load(std::memory_order_acquire)
-                : TaskStatus::Cancelled;
+  if (!Record)
+    return TaskStatus::Cancelled;
+  const TaskStatus Now = Record->Status.load(std::memory_order_acquire);
+  if (Now == TaskStatus::Running && Record->Life &&
+      !Record->Life->Alive.load(std::memory_order_acquire))
+    return TaskStatus::Cancelled;
+  return Now;
 }
 
 const ErrorDiagnostic *TaskHandle::Error() const noexcept {
   const TaskStatus Now = Status();
   if (!Record || Now == TaskStatus::Running || Now == TaskStatus::Succeeded)
     return nullptr;
+  if (Record->Status.load(std::memory_order_acquire) == TaskStatus::Running) {
+    static const ErrorDiagnostic Gone(ErrorCategory::Runtime,
+                                      "the owning state is gone");
+    return &Gone;
+  }
   return &Record->Error;
 }
 
@@ -1895,8 +2049,12 @@ ExecutionResult State::Await(const TaskHandle &Task,
   if (Task.Record->Owner != &R)
     return ExecutionResult(ErrorDiagnostic(
         ErrorCategory::Runtime, "the task belongs to another state"));
+  if (R.Resetting)
+    return ExecutionResult(ErrorDiagnostic(
+        ErrorCategory::Runtime, "the state is being reset"));
 
   const auto Deadline = std::chrono::steady_clock::now() + Timeout;
+  std::size_t OtherPasses = 0;
   CompactTasks(R);
   PumpScope Scope(R);
   for (;;) {
@@ -1915,7 +2073,17 @@ ExecutionResult State::Await(const TaskHandle &Task,
       return ExecutionResult(ErrorDiagnostic(
           ErrorCategory::Runtime, "a task cannot await itself"));
     if (Entry.WaitKey != nullptr) {
-      // Parked until something wakes it: only another thread can, now.
+      // Another scheduled task may be about to fire the awaited signal.
+      // Advance virtual time as Execute does before waiting on the mailbox.
+      if (R.NextDue != std::numeric_limits<double>::infinity() &&
+          OtherPasses++ < 64) {
+        if (R.NextDue > R.Clock)
+          R.Clock = R.NextDue;
+        PumpDue(R, R.Tasks.size(), *Index);
+        continue;
+      }
+      if (OtherPasses >= 64)
+        return ExecutionResult::Pending();
       detail::Mailbox &Mail = *R.Mail;
       std::unique_lock<std::mutex> Guard(Mail.Lock);
       if (!Mail.Posted.wait_until(Guard, Deadline, [&Mail] {
@@ -1956,6 +2124,8 @@ ExecutionResult State::ReloadModule(std::string_view Name, ReloadMode Mode) {
   if (R.Stop.load(std::memory_order_acquire))
     return ExecutionResult(
         ErrorDiagnostic(ErrorCategory::Interrupted, R.StopText()));
+  if (const char *Fault = detail::TaskLimit(R))
+    return ExecutionResult(ErrorDiagnostic(ErrorCategory::Runtime, Fault));
 
   CompactTasks(R);
   PumpScope Scope(R);
@@ -2398,13 +2568,11 @@ ModuleWatcher::Resolver(std::map<std::string, std::string> Aliases) const {
 }
 
 namespace detail {
-void MakeScriptEnvironment(Runtime &R) {
+bool MakeScriptEnvironment(Runtime &R) {
   lua_State *L = R.L;
-  if (R.EnvRef != LUA_NOREF)
-    luna::detail::Unpin(L, R.EnvRef);
-  R.EnvRef = LUA_NOREF;
+  int Ref = LUA_NOREF;
   std::string Fault;
-  (void)RunGuarded(
+  if (!RunGuarded(
       R,
       [&] {
         // As luaL_sandboxthread does: a table whose reads fall through to the
@@ -2416,9 +2584,14 @@ void MakeScriptEnvironment(Runtime &R) {
         lua_setreadonly(L, -1, 1);
         lua_setmetatable(L, -2);
         lua_setsafeenv(L, -1, 1);
-        R.EnvRef = luna::detail::PinTop(L);
+        Ref = luna::detail::PinTop(L);
       },
-      Fault);
+      Fault))
+    return false;
+  if (R.EnvRef != LUA_NOREF)
+    luna::detail::Unpin(L, R.EnvRef);
+  R.EnvRef = Ref;
+  return true;
 }
 
 namespace {
@@ -2443,9 +2616,17 @@ bool State::Reset() {
   if (!IsReady())
     return false;
   detail::Runtime &R = *Core;
-  if (R.HasRunning || R.PumpDepth != 0)
+  if (R.HasRunning || R.PumpDepth != 0 || R.SpareBusy ||
+      R.HostCalls != 0 || R.Committing)
     return false;
 
+  // Cancelling tasks calls OnDone, which may call back into the state.
+  PumpScope Scope(R);
+  R.Resetting = true;
+  struct ResetScope {
+    detail::Runtime &R;
+    ~ResetScope() { R.Resetting = false; }
+  } Reset{R};
   for (std::size_t Index = 0; Index < R.Tasks.size(); ++Index)
     ReleaseTask(R, Index);
   std::erase_if(R.Tasks, [](const detail::Task &Entry) { return Entry.Dead; });
@@ -2458,16 +2639,17 @@ bool State::Reset() {
   }
 
   std::string Fault;
-  (void)detail::RunGuarded(
-      R,
-      [&] {
-        detail::ClearTable(R.L, R.ModuleCacheRef);
-        detail::ClearTable(R.L, R.ModuleLoadingRef);
-      },
-      Fault);
+  if (!detail::RunGuarded(
+          R,
+          [&] {
+            detail::ClearTable(R.L, R.ModuleCacheRef);
+            detail::ClearTable(R.L, R.ModuleLoadingRef);
+          },
+          Fault))
+    return false;
   R.ResolvedKeys.clear();
-  if (R.EnvRef != LUA_NOREF)
-    detail::MakeScriptEnvironment(R);
+  if (R.Settings.IsolateGlobals && !detail::MakeScriptEnvironment(R))
+    return false;
 
   if (IsProfiling())
     (void)StopProfiler();
@@ -2477,6 +2659,7 @@ bool State::Reset() {
   R.ClearStop();
   R.Clock = 0.0;
   R.NextDue = 0.0;
+  R.TickAfter = 0;
   R.FailedTasks = 0;
   lua_gc(R.L, LUA_GCCOLLECT, 0);
   return true;

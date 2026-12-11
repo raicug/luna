@@ -25,21 +25,28 @@ void WaitForSignal(const void *Key);
 class Connection {
 public:
   Connection() = default;
-  explicit Connection(std::function<void()> Detach) : Fn(std::move(Detach)) {}
+  explicit Connection(std::function<void()> Detach,
+                      std::function<bool()> Alive = {})
+      : Shared(std::make_shared<State>(std::move(Detach), std::move(Alive))) {}
 
   [[nodiscard]] bool Connected() const noexcept {
-    return static_cast<bool>(Fn);
+    return Shared && Shared->Detach &&
+           (!Shared->Alive || Shared->Alive());
   }
 
   void Disconnect() {
-    if (Fn) {
-      std::function<void()> Once = std::move(Fn);
+    if (Shared && Shared->Detach) {
+      std::function<void()> Once = std::move(Shared->Detach);
       Once();
     }
   }
 
 private:
-  std::function<void()> Fn;
+  struct State {
+    std::function<void()> Detach;
+    std::function<bool()> Alive;
+  };
+  std::shared_ptr<State> Shared;
 };
 
 struct FireReport {
@@ -127,7 +134,7 @@ public:
 
     if (State *Host = AttachedState()) {
       if (Host->HasWaiters(this)) {
-        Host->Wake(this, [Fired = std::tuple<A...>(Args...)](void *VM) {
+        Host->Wake(this, [Fired = std::tuple<std::decay_t<A>...>(Args...)](void *VM) {
           auto *L = static_cast<lua_State *>(VM);
           lua_checkstack(L, static_cast<int>(sizeof...(A)) * 4 + 8);
           int Pushed = 0;
@@ -187,7 +194,20 @@ private:
   Connection Add(Sink Callback) {
     const std::size_t Id = Next++;
     Slots.push_back(Slot{Id, std::move(Callback)});
-    return Connection([this, Id] { Erase(Id); });
+    std::weak_ptr<int> Life = Alive;
+    return Connection(
+        [this, Id, Life] {
+          if (!Life.expired())
+            Erase(Id);
+        },
+        [this, Id, Life] {
+          if (Life.expired())
+            return false;
+          for (const Slot &Entry : Slots)
+            if (Entry.Id == Id)
+              return Entry.Alive;
+          return false;
+        });
   }
 
   static Sink Make(ScriptHandler Callback) {
@@ -220,6 +240,8 @@ private:
 
   // A deque, so a Connect during a fire never moves the slot being called.
   std::deque<Slot> Slots;
+  // A connection may outlive the signal it refers to.
+  std::shared_ptr<int> Alive = std::make_shared<int>(0);
   std::size_t Next = 1;
   // Fires in progress, and slots emptied during them still to be removed.
   int Firing = 0;

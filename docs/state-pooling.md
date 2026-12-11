@@ -30,7 +30,7 @@ luna::StatePool pool(options);
 | Call | What it does |
 | --- | --- |
 | `Acquire()` | Returns a lease on an idle state, or on a new one after running `Setup`. An exception from `Setup` reaches the caller. |
-| `Prewarm(count)` | Makes states until `count` are idle |
+| `Prewarm(count)` | Makes states until `count` are idle, up to `MaxIdle` |
 | `Idle()` | How many states are waiting |
 | `Leased()` | How many are lent out |
 | `Created()` | How many have ever been made |
@@ -57,7 +57,7 @@ A state that comes back has `OnRelease` called on it, then `Reset()`:
 
 The reset cannot reach what the host keeps: a `Delegate` it held on to, a script handler connected to a host `Signal`, a `Handle` it gave out. Clear those in `OnRelease`, or keep them per lease. A `Chunk` loaded during a lease keeps that lease's globals, so load it again on the next one.
 
-A state returned from inside its own script (a lease released by a function the script called) cannot be reset at that moment. The pool sets it aside and resets it on a later `Acquire` from the same thread, once the script has returned.
+A state returned from inside its own script (a lease released by a function the script called) cannot be reset at that moment. The pool sets it aside and resets it on a later `Acquire` from the same thread, once the script has returned. If a reset fails for any other reason, the state is discarded instead of lent out again.
 
 ## Without a pool
 

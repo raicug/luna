@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -66,7 +67,7 @@ struct Cursor {
     Out = 0;
     for (int Shift = 0; Shift < 64; Shift += 7) {
       unsigned char Piece = 0;
-      if (!Byte(Piece))
+      if (!Byte(Piece) || (Shift == 63 && Piece > 1))
         return false;
       Out |= static_cast<std::uint64_t>(Piece & 0x7F) << Shift;
       if ((Piece & 0x80) == 0)
@@ -102,7 +103,7 @@ struct Cursor {
 
 std::string KeyText(double Key) {
   char Buffer[40];
-  std::snprintf(Buffer, sizeof(Buffer), "%.14g", Key);
+  std::snprintf(Buffer, sizeof(Buffer), "%.17g", Key);
   return Buffer;
 }
 
@@ -405,6 +406,10 @@ bool DecodeLua(lua_State *L, Cursor &In, const SerializeOptions &Options,
     std::uint64_t Items = 0;
     if (!In.Count(Items))
       break;
+    if (Items > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
+      Error = "the table has too many elements";
+      return false;
+    }
     lua_createtable(L, static_cast<int>(Items), 0);
     for (std::uint64_t Index = 0; Index < Items; ++Index) {
       if (!DecodeLua(L, In, Options, Depth + 1, Error))
@@ -472,6 +477,34 @@ Cursor CursorOver(std::string_view Bytes) {
 }
 
 // JSON ---------------------------------------------------------------------------
+
+// JSON text must contain Unicode, not arbitrary bytes or surrogate encodings.
+bool ValidUtf8(std::string_view Text) noexcept {
+  for (std::size_t At = 0; At < Text.size();) {
+    const auto Lead = static_cast<unsigned char>(Text[At]);
+    if (Lead < 0x80) {
+      ++At;
+      continue;
+    }
+    const int Extra = Lead >= 0xC2 && Lead <= 0xDF ? 1
+                    : Lead >= 0xE0 && Lead <= 0xEF ? 2
+                    : Lead >= 0xF0 && Lead <= 0xF4 ? 3
+                                                  : -1;
+    if (Extra < 0 || Text.size() - At <= static_cast<std::size_t>(Extra))
+      return false;
+    const auto Next = static_cast<unsigned char>(Text[At + 1]);
+    if ((Lead == 0xE0 && Next < 0xA0) ||
+        (Lead == 0xED && Next >= 0xA0) ||
+        (Lead == 0xF0 && Next < 0x90) ||
+        (Lead == 0xF4 && Next >= 0x90))
+      return false;
+    for (int Index = 1; Index <= Extra; ++Index)
+      if ((static_cast<unsigned char>(Text[At + Index]) & 0xC0) != 0x80)
+        return false;
+    At += static_cast<std::size_t>(Extra) + 1;
+  }
+  return true;
+}
 
 void PutJsonString(std::string &Out, std::string_view Text) {
   Out += '"';
@@ -542,6 +575,10 @@ bool WriteJson(const OwnedValue &Value, std::string &Out, bool Pretty,
     return true;
   }
   case ValueCategory::String:
+    if (!ValidUtf8(Value.AsString())) {
+      Error = "JSON text contains invalid UTF-8";
+      return false;
+    }
     PutJsonString(Out, Value.AsString());
     return true;
   case ValueCategory::Table: {
@@ -567,6 +604,10 @@ bool WriteJson(const OwnedValue &Value, std::string &Out, bool Pretty,
     Out += '{';
     bool First = true;
     auto Member = [&](std::string_view Key, const OwnedValue &Field) {
+      if (!ValidUtf8(Key)) {
+        Error = "a JSON key contains invalid UTF-8";
+        return false;
+      }
       if (!First)
         Out += ',';
       First = false;
@@ -660,7 +701,7 @@ struct JsonParser {
     while (At < Text.size()) {
       const char Character = Text[At++];
       if (Character == '"')
-        return true;
+        return ValidUtf8(Out) || Fail("a string contains invalid UTF-8");
       if (static_cast<unsigned char>(Character) < 0x20)
         return Fail("a string holds a control character");
       if (Character != '\\') {
@@ -695,14 +736,18 @@ struct JsonParser {
         std::uint32_t Code = 0;
         if (!Hex4(Code))
           return false;
-        if (Code >= 0xD800 && Code <= 0xDBFF &&
-            Text.substr(At, 2) == "\\u") {
+        if (Code >= 0xD800 && Code <= 0xDBFF) {
+          if (Text.substr(At, 2) != "\\u")
+            return Fail("a high surrogate needs a low surrogate");
           At += 2;
           std::uint32_t Low = 0;
           if (!Hex4(Low))
             return false;
-          if (Low >= 0xDC00 && Low <= 0xDFFF)
-            Code = 0x10000 + ((Code - 0xD800) << 10) + (Low - 0xDC00);
+          if (Low < 0xDC00 || Low > 0xDFFF)
+            return Fail("a high surrogate needs a low surrogate");
+          Code = 0x10000 + ((Code - 0xD800) << 10) + (Low - 0xDC00);
+        } else if (Code >= 0xDC00 && Code <= 0xDFFF) {
+          return Fail("a low surrogate has no high surrogate");
         }
         PutUtf8(Out, Code);
         break;
@@ -803,20 +848,41 @@ struct JsonParser {
       return Literal("null");
     }
     const std::size_t Start = At;
-    if (At < Text.size() && Text[At] == '-')
+    if (Text[At] == '-')
       ++At;
-    while (At < Text.size() &&
-           ((Text[At] >= '0' && Text[At] <= '9') || Text[At] == '.' ||
-            Text[At] == 'e' || Text[At] == 'E' || Text[At] == '+' ||
-            Text[At] == '-'))
+    if (At >= Text.size())
+      return Fail("a number is malformed");
+    if (Text[At] == '0') {
       ++At;
-    if (Start == At)
+      if (At < Text.size() && Text[At] >= '0' && Text[At] <= '9')
+        return Fail("a number has a leading zero");
+    } else if (Text[At] >= '1' && Text[At] <= '9') {
+      while (At < Text.size() && Text[At] >= '0' && Text[At] <= '9')
+        ++At;
+    } else {
       return Fail("unexpected text");
+    }
+    if (At < Text.size() && Text[At] == '.') {
+      ++At;
+      if (At >= Text.size() || Text[At] < '0' || Text[At] > '9')
+        return Fail("a number has no fractional digits");
+      while (At < Text.size() && Text[At] >= '0' && Text[At] <= '9')
+        ++At;
+    }
+    if (At < Text.size() && (Text[At] == 'e' || Text[At] == 'E')) {
+      ++At;
+      if (At < Text.size() && (Text[At] == '+' || Text[At] == '-'))
+        ++At;
+      if (At >= Text.size() || Text[At] < '0' || Text[At] > '9')
+        return Fail("a number has no exponent digits");
+      while (At < Text.size() && Text[At] >= '0' && Text[At] <= '9')
+        ++At;
+    }
     const std::string Number(Text.substr(Start, At - Start));
     char *End = nullptr;
     const double Parsed = std::strtod(Number.c_str(), &End);
-    if (!End || *End != '\0')
-      return Fail("a number is malformed");
+    if (!End || *End != '\0' || !std::isfinite(Parsed))
+      return Fail("a number is malformed or out of range");
     Out = OwnedValue::Number(Parsed);
     return true;
   }
@@ -896,6 +962,9 @@ template <> struct CustomCodec<Decoded, void> {
   }
   static bool Accepts(lua_State *, int) { return false; }
   static int Write(lua_State *L, const Decoded &Value) {
+    if (Value.Options->MaxDecodeBytes != 0 &&
+        Value.Bytes.size() > Value.Options->MaxDecodeBytes)
+      throw MarshalError("the data exceeds the decode byte limit");
     Cursor In = CursorOver(Value.Bytes);
     std::string Error;
     const int Base = lua_gettop(L);
@@ -927,6 +996,9 @@ Outcome<std::string> Serialize(const OwnedValue &Value,
 
 Outcome<OwnedValue> Deserialize(std::string_view Bytes,
                                 const SerializeOptions &Options) {
+  if (Options.MaxDecodeBytes != 0 && Bytes.size() > Options.MaxDecodeBytes)
+    return Outcome<OwnedValue>(ErrorDiagnostic(
+        ErrorCategory::Runtime, "the data exceeds the decode byte limit"));
   detail::Cursor In = detail::CursorOver(Bytes);
   std::string Error;
   OwnedValue Value;

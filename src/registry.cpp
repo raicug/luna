@@ -651,17 +651,36 @@ void LinkBatch(Runtime &R, Batch &Pending, std::string &Error) {
                       -1, -1, std::move(Source));
     }
 
-    for (const std::pair<std::string, std::string> &Alias : Entry.Aliases) {
-      lua_getfield(L, -1, Alias.second.c_str());
-      if (lua_isnil(L, -1)) {
-        lua_pop(L, 1);
-        continue;
+    // Aliases may refer to aliases listed later. Resolve the whole chain,
+    // and reject cycles instead of silently leaving an entry out.
+    std::vector<bool> Linked(Entry.Aliases.size(), false);
+    std::size_t Remaining = Linked.size();
+    bool Progress = true;
+    while (Remaining != 0 && Progress) {
+      Progress = false;
+      for (std::size_t Index = 0; Index < Entry.Aliases.size(); ++Index) {
+        if (Linked[Index])
+          continue;
+        const auto &Alias = Entry.Aliases[Index];
+        lua_getfield(L, -1, Alias.second.c_str());
+        if (lua_isnil(L, -1)) {
+          lua_pop(L, 1);
+          continue;
+        }
+        lua_setfield(L, -2, Alias.first.c_str());
+        SymbolSource Source;
+        Source.Value = Entry.AsObjects ? "EnumItem" : "number";
+        World.AddSymbol(Entry.Name + "." + Alias.first,
+                        SymbolKind::EnumeratorAlias, -1, -1, std::move(Source));
+        Linked[Index] = true;
+        --Remaining;
+        Progress = true;
       }
-      lua_setfield(L, -2, Alias.first.c_str());
-      SymbolSource Source;
-      Source.Value = Entry.AsObjects ? "EnumItem" : "number";
-      World.AddSymbol(Entry.Name + "." + Alias.first,
-                      SymbolKind::EnumeratorAlias, -1, -1, std::move(Source));
+    }
+    if (Remaining != 0) {
+      Error = "enum '" + Entry.Name + "' has cyclic aliases";
+      lua_pop(L, 1);
+      break;
     }
     lua_setreadonly(L, -1, 1);
 
@@ -1072,6 +1091,14 @@ RegistrationResult BindingRegistry::CommitBatch(detail::Batch &&Pending) {
   if (Runtime_->ConfigurationLocked)
     return RegistrationResult(ErrorDiagnostic(
         ErrorCategory::Registration, "the state's bindings are locked"));
+  if (Runtime_->Committing)
+    return RegistrationResult(ErrorDiagnostic(
+        ErrorCategory::Registration, "a registration is already in progress"));
+  Runtime_->Committing = true;
+  struct CommitScope {
+    detail::Runtime &R;
+    ~CommitScope() { R.Committing = false; }
+  } Scope{*Runtime_};
   return detail::Commit(*Runtime_, std::move(Pending));
 }
 

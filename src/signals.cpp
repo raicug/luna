@@ -64,6 +64,7 @@ void ScriptConnection::Disconnect() const {
     if (Entry.Id == Id)
       Entry.Alive = false;
   }
+  Prune(*Core);
 }
 
 bool ScriptConnection::Connected() const {
@@ -100,6 +101,7 @@ std::size_t ScriptSignal::ConnectionCount() const {
 void ScriptSignal::DisconnectAll() const {
   for (detail::Subscription &Entry : Core->Subscriptions)
     Entry.Alive = false;
+  Prune(*Core);
 }
 
 void ScriptSignal::Bind(void *VM) const {

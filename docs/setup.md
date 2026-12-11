@@ -43,6 +43,8 @@ Link to `luna::luna` and nothing else. Luau's include directories come through t
 
 ## Build options
 
+The development targets and bundled archive default to off when luna is added as a subproject. The following defaults apply to a standalone build.
+
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `LUNA_BUILD_TESTING` | `ON` | Builds `luna_tests` and `luna_boundary` and registers them with CTest |

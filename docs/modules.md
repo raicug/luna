@@ -39,6 +39,8 @@ Any callable with that shape works, so modules can come from files, an archive, 
 | `ReloadModule(name[, mode])` | Runs a loaded module again; see [Hot reloading](hot-reloading.md) |
 | `luna::DirectoryLoader(root)` | A loader that reads files under `root` |
 
+Cancelling a task while it is loading a module releases its loading claim, so another task can require the module again.
+
 Calling `SetModuleLoader` again replaces the loader and keeps the modules already loaded. `require` also shows up in `Symbols()` and the generated definitions.
 
 ## DirectoryLoader
@@ -49,7 +51,7 @@ Calling `SetModuleLoader` again replaces the loader and keeps the modules alread
 2. `root/<name>.lua`
 3. `root/<name>/init.luau`
 
-A leading `./` is ignored. An absolute path, a backslash, a `:` or a `..` segment finds nothing, so a script cannot read outside `root`.
+A leading `./` is ignored. An absolute path, a backslash, a `:` or a `..` segment finds nothing. The resolved file must also be inside the canonical root, so links to files outside it are refused. The directory must not be writable by untrusted code while modules are being loaded.
 
 Names are passed to the loader exactly as written, so `require("./util")` means the same module from every file. For names relative to the requiring module, use a resolver.
 

@@ -269,6 +269,10 @@ bool ReadHandleInstance(lua_State *L, int Index, TypeId ClassId, void **Subject,
     Why = "expected a handle, got an instance that is not one";
     return false;
   }
+  if (!IsUsable(Instance)) {
+    Why = "the handle is no longer available";
+    return false;
+  }
   void *Pointer = Instance->Pointer;
   Model *World = ModelFromLua(L);
   if (ClassId == NoType || !World ||
@@ -316,8 +320,18 @@ bool PushSharedInstance(lua_State *L, const void *TypeToken,
   if (!Info)
     return false;
 
-  if (Info->Interned && PushInterned(L, Info->InternRef, Subject.get()))
+  if (Info->Interned && PushInterned(L, Info->InternRef, Subject.get())) {
+    // The first return may have been borrowed. Keep the same Lua identity,
+    // but retain ownership once a shared_ptr is returned for that object.
+    auto *Instance = static_cast<Object *>(lua_touserdata(L, -1));
+    if (Instance && static_cast<ObjectTag>(Instance->Tag) ==
+                        ObjectTag::Borrowed) {
+      Instance->Shared = std::move(Subject);
+      Instance->Control = nullptr;
+      Instance->Tag = static_cast<std::uint8_t>(ObjectTag::Shared);
+    }
     return true;
+  }
 
   // Subject stays with this frame until the userdata exists, so a failed
   // allocation (which throws) still releases it.

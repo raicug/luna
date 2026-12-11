@@ -1,6 +1,10 @@
 #include <luna/pool.hpp>
 
+#include "runtime.hpp"
+
+#include <algorithm>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -23,6 +27,8 @@ struct PoolCore {
     Settings.IsolateGlobals = true;
     Settings.Sandbox = true;
     auto Made = std::make_unique<State>(Settings);
+    if (!Made->IsReady())
+      throw std::runtime_error("the state could not be made");
     if (Options.Setup)
       Options.Setup(*Made);
     Made->LockConfiguration();
@@ -31,6 +37,12 @@ struct PoolCore {
       ++Created;
     }
     return Made;
+  }
+
+  // A running state must wait; a state that failed to reset is discarded.
+  bool IsBusy(State &Held) const noexcept {
+    const Runtime *R = Held.GetRuntime();
+    return R && (R->HasRunning || R->PumpDepth != 0 || R->SpareBusy);
   }
 
   void Return(std::unique_ptr<State> Held) {
@@ -45,9 +57,9 @@ struct PoolCore {
     const bool Clean = Held->Reset();
     std::lock_guard<std::mutex> Guard(Lock);
     --Leased;
-    if (!Clean)
+    if (!Clean && IsBusy(*Held))
       Busy.emplace_back(std::move(Held), std::this_thread::get_id());
-    else if (Idle.size() < Options.MaxIdle)
+    else if (Clean && Idle.size() < Options.MaxIdle)
       Idle.push_back(std::move(Held));
   }
 
@@ -70,9 +82,9 @@ struct PoolCore {
     for (std::unique_ptr<State> &Held : Mine) {
       const bool Clean = Held->Reset();
       std::lock_guard<std::mutex> Guard(Lock);
-      if (!Clean)
+      if (!Clean && IsBusy(*Held))
         Busy.emplace_back(std::move(Held), Here);
-      else if (Idle.size() < Options.MaxIdle)
+      else if (Clean && Idle.size() < Options.MaxIdle)
         Idle.push_back(std::move(Held));
     }
   }
@@ -130,6 +142,7 @@ StatePool::Lease StatePool::Acquire() {
 }
 
 void StatePool::Prewarm(std::size_t Count) {
+  Count = std::min(Count, Core->Options.MaxIdle);
   for (;;) {
     {
       std::lock_guard<std::mutex> Guard(Core->Lock);
@@ -138,7 +151,8 @@ void StatePool::Prewarm(std::size_t Count) {
     }
     std::unique_ptr<State> Made = Core->Make();
     std::lock_guard<std::mutex> Guard(Core->Lock);
-    Core->Idle.push_back(std::move(Made));
+    if (Core->Idle.size() < Count)
+      Core->Idle.push_back(std::move(Made));
   }
 }
 

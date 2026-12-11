@@ -16,7 +16,7 @@ for (int frame = 0; frame < 240; ++frame)
 
 - Time is virtual. The scheduler keeps a clock that moves only when the host calls `Tick(dt)`, or when `Execute` moves it forward.
 - A task is due when its wake time has passed. `Tick` resumes every due task once.
-- A task is parked when it waits for an event instead of a time. Only a `Wake` resumes it.
+- A task is parked when it waits for an event instead of a time. Only a `Wake` resumes it. `Await` may run scheduled tasks that produce that wake, and returns pending if other tasks keep running without waking its target.
 - Finished tasks are reclaimed automatically, so `TaskSlots()` stays small however many scripts have run.
 
 ## Running source
@@ -29,8 +29,8 @@ for (int frame = 0; frame < 240; ++frame)
 | `Spawn(source[, name])` | Starts a task and returns its handle at its first suspension. The host must call `Tick` for it to continue. Returns 0 if the source does not compile. |
 | `SpawnTask(source[, name[, budget]])` | Like `Spawn`, and returns a [`TaskHandle`](async.md#task-handles) that keeps the result |
 | `Load(source[, name])` | Compiles once into a `Chunk` that can run many times; see [Chunks](#chunks) |
-| `Tick(dt)` | Moves the clock forward `dt` seconds and resumes every due task |
-| `Cancel(handle)` | Drops a task. False if it is not running. |
+| `Tick(dt)` | Moves the clock forward by a finite `dt` and resumes due tasks (subject to an optional resume limit) |
+| `Cancel(handle)` | Drops a suspended or waiting task. False if it is already finished or currently executing. |
 | `PendingTasks()` | How many tasks are alive |
 | `TaskSlots()` | Scheduler entries, finished ones not yet reclaimed included |
 

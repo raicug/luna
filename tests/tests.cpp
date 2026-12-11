@@ -2762,6 +2762,16 @@ void TestDirectoryLoader() {
   Check(!Loader("ui\\menu"), "a backslash finds nothing");
   Check(!Loader("nothing"), "a missing module finds nothing");
 
+  std::error_code LinkError;
+  fs::create_symlink(Root.parent_path() / "outside.luau",
+                     Root / "linked.luau", LinkError);
+  if (!LinkError) {
+    Check(!Loader("linked"), "a link outside the root finds nothing");
+    luna::ModuleResolver Resolver = luna::DirectoryResolver(Root);
+    Check(!Resolver.Resolve("linked", ""),
+          "a resolver refuses a link outside the root too");
+  }
+
   Fixture F;
   Check(F.State.SetModuleLoader(Loader).IsSuccess(),
         "a directory loader installs");
@@ -3285,6 +3295,14 @@ void TestProfiler() {
 }
 
 void TestPromises() {
+  std::function<void()> Work;
+  luna::Promise<int> Submitted = luna::Async(
+      [] { return 42; }, [&Work](std::function<void()> Job) {
+        Work = std::move(Job);
+      });
+  Check(Work && !Submitted.IsSettled(), "Async submits work to the host");
+  Work();
+  Check(Submitted.IsSettled(), "the submitted work settles its promise");
   Fixture F;
   luna::BindingRegistry Registry = F.State.Bindings();
   (void)luna::RegisterTaskLibrary(Registry);
@@ -3444,6 +3462,27 @@ void TestTaskHandles() {
             Long.Error(),
         "a cancelled task's handle says so");
   Check(!F.State.Track(987654321).IsValid(), "an unknown handle is not tracked");
+
+  luna::TaskBudget Budget;
+  Budget.Instructions = 100;
+  luna::TaskHandle Cancelled = F.State.SpawnTask("wait(100)", "cancelled", Budget);
+  Cancelled.OnDone([&F](const luna::TaskHandle &) {
+    for (int Index = 0; Index < 128; ++Index)
+      (void)F.State.Spawn("wait(100)");
+  });
+  Check(Cancelled.Cancel() && Cancelled.IsDone() &&
+            F.State.PendingTasks() == 128,
+        "cancelling a budgeted task lets its callback grow the task list");
+  Check(F.State.Reset() && F.State.PendingTasks() == 0,
+        "the tasks started by the callback can all be reset");
+
+  luna::TaskHandle Reset = F.State.SpawnTask("wait(100)");
+  bool SpawnRefused = false;
+  Reset.OnDone([&F, &SpawnRefused](const luna::TaskHandle &) {
+    SpawnRefused = F.State.Spawn("wait(100)") == 0;
+  });
+  Check(F.State.Reset() && SpawnRefused && F.State.PendingTasks() == 0,
+        "a reset callback cannot start another task");
 
   luna::Chunk Summed =
       F.State.Load("local a, b = ... wait(1) return a + b", "sum");
@@ -4017,6 +4056,19 @@ void TestSerialization() {
   Check(!luna::Deserialize("nope").IsSuccess() &&
             !luna::Deserialize(Bytes.Value().substr(0, 6)).IsSuccess(),
         "data that is not a value is refused");
+  std::string Overflow = luna::Serialize(luna::OwnedValue::Text("")).Value();
+  Overflow.pop_back();
+  Overflow.append(9, static_cast<char>(0x80));
+  Overflow += static_cast<char>(2);
+  Check(!luna::Deserialize(Overflow).IsSuccess(),
+        "a string length that overflows a varint is refused");
+  luna::SerializeOptions Limited;
+  Limited.MaxDecodeBytes = Bytes.Value().size() - 1;
+  Check(!luna::Deserialize(Bytes.Value(), Limited).IsSuccess(),
+        "the decoder refuses input above its byte limit");
+  ++Limited.MaxDecodeBytes;
+  Check(luna::Deserialize(Bytes.Value(), Limited).IsSuccess(),
+        "input at the decode byte limit is accepted");
 
   const luna::Outcome<luna::OwnedValue> Parsed =
       luna::FromJson(R"( {"a": [1, 2, {"b": null}], "s": "x\"yé"} )");
@@ -4085,7 +4137,367 @@ void TestSerialization() {
         "scripts read and write JSON");
 }
 
+void TestSchedulerLimits() {
+  luna::StateOptions Options;
+  Options.MaxPendingTasks = 3;
+  Options.MaxResumesPerTick = 1;
+  luna::State State(Options);
+  (void)luna::RegisterTaskLibrary(State.Bindings());
+
+  luna::TaskHandle First = State.SpawnTask("while true do wait(0) end");
+  luna::TaskHandle Second = State.SpawnTask("wait(0) return 2");
+  luna::TaskHandle Third = State.SpawnTask("wait(0) return 3");
+  Check(State.PendingTasks() == 3 &&
+            State.SpawnTask("return 4").Status() == luna::TaskStatus::Failed &&
+            !State.Execute("return 4").IsSuccess(),
+        "a full scheduler refuses new tasks");
+  State.Tick(0);
+  Check(!Second.IsDone() && !Third.IsDone(), "Tick resumes one due task");
+  State.Tick(0);
+  Check(Second.IsDone() && !Third.IsDone(),
+        "the next tick reaches the second task");
+  State.Tick(0);
+  Check(Third.IsDone(), "a repeating task does not starve later tasks");
+  Check(First.Cancel() && State.Execute("return 4").IsSuccess(),
+        "ending a task makes room for another");
+
+  luna::StateOptions One;
+  One.MaxPendingTasks = 1;
+  luna::State Limited(One);
+  (void)luna::RegisterTaskLibrary(Limited.Bindings());
+  Check(Limited.Execute("assert(task.defer(function() end) == 0)\n"
+                        "local ok = pcall(coroutine.wrap(function() wait(0) end))\n"
+                        "assert(not ok)")
+            .IsSuccess() &&
+            Limited.PendingTasks() == 0,
+        "scripts cannot bypass the task limit by making coroutines");
+}
+
+void TestSchedulerCorrections() {
+  {
+    luna::State S;
+    (void)luna::RegisterTaskLibrary(S.Bindings());
+    (void)S.SetModuleLoader([](std::string_view) -> std::optional<std::string> {
+      return "wait(1) return 42";
+    });
+    luna::TaskHandle First = S.SpawnTask("return require('module')");
+    Check(!First.IsDone() && First.Cancel(),
+          "a suspended module loader can be cancelled");
+    luna::TaskHandle Again = S.SpawnTask("return require('module')");
+    S.Tick(1.0);
+    Check(Again.Status() == luna::TaskStatus::Succeeded &&
+              Again.Results().At(0).AsNumber() == 42.0,
+          "cancelling a loader releases its module for the next require");
+  }
+
+  {
+    luna::State S;
+    static int Key = 0;
+    S.Bindings().Register("park", [] { luna::WaitForSignal(&Key); });
+    luna::TaskHandle Task = S.SpawnTask("park()");
+    S.Wake(&Key, [](void *) -> int {
+      throw std::runtime_error("wake failure");
+    });
+    S.Tick(0.0);
+    Check(Task.Status() == luna::TaskStatus::Failed && Task.Error() &&
+              Task.Error()->Message().find("wake failure") !=
+                  std::string::npos && S.Reset(),
+          "a throwing wake becomes a failed task and leaves Reset usable");
+  }
+
+  {
+    luna::TaskHandle Orphan;
+    {
+      luna::State S;
+      (void)luna::RegisterTaskLibrary(S.Bindings());
+      Orphan = S.SpawnTask("wait(100)");
+    }
+    Check(Orphan.IsDone() &&
+              Orphan.Status() == luna::TaskStatus::Cancelled &&
+              Orphan.Error() != nullptr,
+          "a task handle notices when its state has gone");
+  }
+
+  {
+    luna::State S;
+    (void)luna::RegisterTaskLibrary(S.Bindings());
+    static int Key = 0;
+    S.Bindings().Register("park", [] { luna::WaitForSignal(&Key); });
+    S.Bindings().Register("wake", [&S] { S.Wake(&Key); });
+    luna::TaskHandle Waiter = S.SpawnTask("park() return 42");
+    (void)S.SpawnTask("wait(1) wake()");
+    const luna::ExecutionResult Done =
+        S.Await(Waiter, std::chrono::milliseconds(50));
+    Check(Done.IsSuccess() && !Done.IsPending() &&
+              Waiter.Results().At(0).AsNumber() == 42.0,
+          "Await runs the scheduled task that wakes its target");
+  }
+
+  {
+    luna::State S;
+    (void)luna::RegisterTaskLibrary(S.Bindings());
+    static int Key = 0;
+    S.Bindings().Register("park", [] { luna::WaitForSignal(&Key); });
+    luna::TaskHandle Waiter = S.SpawnTask("park()");
+    luna::TaskHandle Spinner =
+        S.SpawnTask("while true do wait(0) end");
+    Check(S.Await(Waiter).IsPending() && !Waiter.IsDone() &&
+              Spinner.Status() == luna::TaskStatus::Running,
+          "Await returns pending even if another task runs forever");
+  }
+
+  {
+    luna::State S;
+    (void)luna::RegisterTaskLibrary(S.Bindings());
+    luna::TaskHandle Later = S.SpawnTask("wait(1) return 42");
+    S.Tick(std::numeric_limits<double>::infinity());
+    Check(!Later.IsDone() && S.Statistics().Clock == 0.0,
+          "an infinite tick cannot corrupt the scheduler clock");
+    S.Tick(1.0);
+    Check(Later.IsDone(), "a valid tick still resumes the task");
+  }
+
+  {
+    luna::State S;
+    (void)luna::RegisterTaskLibrary(S.Bindings());
+    S.Bindings().Register("cancel", [&S](double Id) {
+      return S.Cancel(static_cast<std::uint64_t>(Id));
+    });
+    luna::TaskHandle Running =
+        S.SpawnTask("wait(1) cancelled = cancel(id) finished = true");
+    (void)S.Set("id", static_cast<double>(Running.Id()));
+    S.Tick(1.0);
+    Check(Running.Status() == luna::TaskStatus::Succeeded &&
+              S.Get<bool>("cancelled").ValueOr(true) == false &&
+              S.Get<bool>("finished").ValueOr(false),
+          "a running task cannot be cancelled out from under itself");
+  }
+}
+
+void TestRegistrationAndValueCorrections() {
+  {
+    luna::State S;
+    luna::BindingRegistry Registry = S.Bindings();
+    bool InnerSucceeded = true;
+    luna::NamespaceBuilder Batch = Registry.BeginBatch();
+    Batch.RegisterConstant("before", luna::OwnedValue(1));
+    Batch.RegisterValue("nested", [&] {
+      InnerSucceeded =
+          Registry.Register("inner", [] { return 42; }).IsSuccess();
+      return 2;
+    });
+    Batch.RegisterValue("fail", []() -> int {
+      throw std::runtime_error("the factory failed");
+    });
+    const luna::RegistrationResult Committed = Batch.Commit();
+    Check(!Committed.IsSuccess() && !InnerSucceeded &&
+              S.Execute("assert(before == nil and nested == nil "
+                        "and inner == nil)").IsSuccess(),
+          "nested registration cannot destroy the outer transaction's undo");
+  }
+
+  {
+    luna::State S;
+    S.Bindings().Register("reset", [&S] { return S.Reset(); });
+    Check(S.Execute("function resetme() return reset() end").IsSuccess() &&
+              S.Call<bool>("resetme").ValueOr(true) == false,
+          "Reset is refused while a host call is running");
+  }
+
+  {
+    luna::StateOptions Options;
+    Options.InstructionBudget = 30;
+    luna::State S(Options);
+    Check(S.Execute("function expensive() local x = 0 "
+                    "for i = 1, 1000 do x += i end return x end")
+              .IsSuccess() &&
+              !S.Call<double>("expensive").IsSuccess(),
+          "a host call respects the state's instruction budget");
+  }
+
+  {
+    luna::OwnedValue Table = luna::OwnedValue::Table();
+    Table.SetField("x", 1).SetField("x", 2);
+    const luna::Outcome<std::string> Text = luna::ToJson(Table);
+    Check(Table.FieldCount() == 1 && Table.Field("x").AsNumber() == 2.0 &&
+              Text.IsSuccess() && Text.Value() == R"({"x":2})",
+          "setting a named field again replaces its previous value");
+    const luna::Outcome<luna::OwnedValue> Parsed =
+        luna::FromJson(R"({"x":1,"x":2})");
+    Check(Parsed.IsSuccess() &&
+              Parsed.Value().Field("x").AsNumber() == 2.0 &&
+              Parsed.Value().FieldCount() == 1,
+          "duplicate JSON properties take their final value");
+  }
+
+  {
+    luna::State S;
+    Check(S.Execute("function precision() "
+                    "return {[1.000000000000001] = 1, "
+                    "[1.000000000000002] = 2} end").IsSuccess(),
+          "numeric key precision fixture compiles");
+    const luna::Outcome<luna::OwnedValue> Table =
+        S.Call<luna::OwnedValue>("precision");
+    Check(Table.IsSuccess() && Table.Value().FieldCount() == 2,
+          "nearby numeric keys retain their identity when copied out");
+  }
+
+  {
+    for (const char *Text :
+         {"01", "1.", ".1", "1e999", "1e", "1e+", "-",
+          R"("\uD800")", R"("\uDC00")",
+          R"("\uD800\u0041")"}) {
+      Check(!luna::FromJson(Text).IsSuccess(),
+            "a malformed JSON number or surrogate is refused");
+    }
+    Check(luna::FromJson(R"("\uD834\uDD1E")").IsSuccess(),
+          "a valid JSON surrogate pair is accepted");
+
+    std::string Invalid = "\"";
+    Invalid += static_cast<char>(0xC0);
+    Invalid += static_cast<char>(0x80);
+    Invalid += "\"";
+    Check(!luna::FromJson(Invalid).IsSuccess() &&
+              !luna::ToJson(luna::OwnedValue::Text(
+                   std::string_view(Invalid.data() + 1, 2))).IsSuccess(),
+          "invalid UTF-8 is refused on JSON input and output");
+  }
+
+  {
+    luna::State S;
+    S.Bindings().Register("narrow", [](float Value) { return double(Value); });
+    Check(!S.Execute("narrow(1e300)").IsSuccess() &&
+              S.Execute("assert(narrow(1.5) == 1.5)").IsSuccess(),
+          "finite numbers too large for float are rejected");
+  }
+
+  {
+    enum class Sample : std::int64_t { One = 1 };
+    luna::State S;
+    luna::BindingRegistry Registry = S.Bindings();
+    const luna::RegistrationResult Forward =
+        Registry.RegisterEnum<Sample>("Aliases")
+            .Value("One", Sample::One)
+            .Alias("First", "Second")
+            .Alias("Second", "One")
+            .Commit();
+    Check(Forward.IsSuccess() &&
+              S.Execute("assert(Aliases.First == Aliases.Second "
+                        "and Aliases.Second == Aliases.One)").IsSuccess(),
+          "enum aliases can refer to aliases declared later");
+    const luna::RegistrationResult Cycle =
+        Registry.RegisterEnum<Sample>("Cycle")
+            .Value("One", Sample::One)
+            .Alias("A", "B")
+            .Alias("B", "A")
+            .Commit();
+    Check(!Cycle.IsSuccess() &&
+              S.Execute("assert(Cycle == nil)").IsSuccess(),
+          "cyclic enum aliases fail registration atomically");
+  }
+}
+
+void TestSignalAndOwnershipCorrections() {
+  {
+    luna::Connection After;
+    {
+      luna::Signal<void()> Signal;
+      luna::Connection First = Signal.Connect([] {});
+      luna::Connection Copy = First;
+      First.Disconnect();
+      Check(!Copy.Connected() && Signal.HandlerCount() == 0,
+            "copies share the same connection's disconnected state");
+      After = Signal.Connect([] {});
+      Signal.Clear();
+      Check(!After.Connected(), "clearing a signal invalidates its connections");
+      After = Signal.Connect([] {});
+    }
+    Check(!After.Connected(), "a connection knows its signal was destroyed");
+    After.Disconnect();
+  }
+
+  {
+    luna::ScriptSignal Signal("changed");
+    std::weak_ptr<int> Weak;
+    {
+      auto Value = std::make_shared<int>(42);
+      Weak = Value;
+      luna::ScriptConnection Connection = Signal.Connect(
+          [Value](const luna::ValuePack &) {}, false);
+      Value.reset();
+      Connection.Disconnect();
+    }
+    Check(Weak.expired() && Signal.ConnectionCount() == 0,
+          "disconnecting a script signal releases its captures immediately");
+  }
+
+  {
+    luna::State S;
+    luna::Signal<void(const std::string &)> Signal;
+    Signal.Attach(S);
+    S.Bindings().Register("park", [&Signal] {
+      luna::WaitForSignal(&Signal);
+    });
+    luna::TaskHandle Task = S.SpawnTask("return park()");
+    std::string Value = "original";
+    Signal.Fire(Value);
+    Value = "changed";
+    S.Tick(0.0);
+    Check(Task.IsDone() && Task.Results().At(0).AsString() == "original",
+          "a signal copies reference arguments until waiters resume");
+  }
+
+  {
+    luna::State S;
+    luna::BindingRegistry Registry = S.Bindings();
+    (void)Registry.RegisterClass<Gadget>("Gadget")
+        .Interned()
+        .Field("Value", &Gadget::Value)
+        .Commit();
+    auto Object = std::make_shared<Gadget>(Gadget{7});
+    std::weak_ptr<Gadget> Weak = Object;
+    Registry.Register("borrow", [&Object] { return Object.get(); });
+    Registry.Register("share", [&Object] { return Object; });
+    Check(S.Execute("a = borrow() b = share() assert(a == b)").IsSuccess(),
+          "interning keeps one instance when ownership changes");
+    Object.reset();
+    Check(!Weak.expired() &&
+              S.Execute("assert(a.Value == 7 and b.Value == 7)").IsSuccess(),
+          "an interned borrowed instance retains later shared ownership");
+  }
+
+  {
+    luna::State S;
+    luna::BindingRegistry Registry = S.Bindings();
+    (void)Registry.RegisterClass<Gadget>("Gadget")
+        .Field("Value", &Gadget::Value)
+        .Commit();
+    Gadget Object{42};
+    luna::Handle<Gadget> Handle(&Object);
+    Registry.Register("handle", [Handle] { return Handle; });
+    Registry.Register("read", [](luna::Handle<Gadget> Input) {
+      return Input->Value;
+    });
+    Check(S.Execute("assert(read(handle()) == 42)").IsSuccess(),
+          "a valid handle is accepted as a bound parameter");
+    Handle.Invalidate();
+    Check(!S.Execute("read(handle())").IsSuccess(),
+          "a revoked handle is refused as a bound parameter");
+  }
+}
+
 void TestStatePool() {
+  // A limit can be enough to allocate a VM but not to open its libraries.
+  for (std::size_t Bytes = 1024; Bytes <= 64 * 1024; Bytes += 1024) {
+    luna::StateOptions Limited;
+    Limited.MemoryLimitBytes = Bytes;
+    Limited.IsolateGlobals = true;
+    Limited.Sandbox = true;
+    luna::State State(Limited);
+    Check(!State.IsReady() || State.MemoryUsed() <= Bytes,
+          "startup either succeeds within its limit or leaves no ready state");
+  }
+
   std::map<std::string, std::string> Sources;
   Sources["config"] = "return { volume = 1 }";
   luna::StatePoolOptions Options;
@@ -4154,8 +4566,20 @@ void TestStatePool() {
     Worker.join();
   Check(Done == 100, "leases work from several threads, each one clean");
 
-  Pool.Prewarm(1);
-  Check(Pool.Idle() >= 1, "Prewarm fills the pool");
+  Pool.Prewarm(4);
+  Check(Pool.Idle() == 1, "Prewarm respects MaxIdle");
+
+  luna::StatePoolOptions Tiny;
+  Tiny.Options.MemoryLimitBytes = 1;
+  luna::StatePool Unready(Tiny);
+  bool Refused = false;
+  try {
+    (void)Unready.Acquire();
+  } catch (const std::exception &) {
+    Refused = true;
+  }
+  Check(Refused && Unready.Idle() == 0 && Unready.Leased() == 0,
+        "a state that could not start is never leased");
 
   luna::StatePool::Lease Holder;
   luna::StatePoolOptions Dropping;
@@ -4274,6 +4698,10 @@ int main() {
   TestModuleResolvers();
   TestObjectHandles();
   TestSerialization();
+  TestSchedulerLimits();
+  TestSchedulerCorrections();
+  TestRegistrationAndValueCorrections();
+  TestSignalAndOwnershipCorrections();
   TestStatePool();
   std::printf("\n%d checks, %d failure%s\n", Cases, Failures,
               Failures == 1 ? "" : "s");

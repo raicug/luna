@@ -185,6 +185,11 @@ struct Runtime {
   std::size_t DeadTasks = 0;
   int PumpDepth = 0;
   std::uint64_t NextId = 1;
+  // The last task a limited Tick resumed, so the next one starts after it.
+  std::uint64_t TickAfter = 0;
+  bool Resetting = false;
+  bool Committing = false;
+  int HostCalls = 0;
   // The thread Delegate::Invoke runs on when no other invoke is using it.
   lua_State *SpareThread = nullptr;
   bool SpareBusy = false;
@@ -287,7 +292,7 @@ void FinishRecord(Runtime &R, std::size_t Index, const ErrorDiagnostic *Failure)
 void DropRecord(Runtime &R, std::size_t Index);
 // Gives a thread made for a script the script environment, when isolated.
 void PrepareScriptThread(Runtime &R, lua_State *Co);
-void MakeScriptEnvironment(Runtime &R);
+bool MakeScriptEnvironment(Runtime &R);
 std::shared_ptr<BudgetState> MakeBudget(Runtime &R, const TaskBudget &Limits);
 void AttachBudget(Runtime &R, Task &Entry, std::shared_ptr<BudgetState> Budget);
 const char *BudgetExceeded(Runtime &R, lua_State *L);
