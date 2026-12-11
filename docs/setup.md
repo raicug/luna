@@ -7,7 +7,7 @@ luna is a static library built with CMake. It needs Luau, which the build fetche
 | Requirement | Version |
 | --- | --- |
 | CMake | 3.20 or newer |
-| Compiler | C++20. CI builds and tests MSVC (Visual Studio 2022) on Windows, and GCC and Clang on Linux. macOS is not tested. |
+| Compiler | C++20. CI is configured for MSVC on Windows, GCC and Clang on Linux, and Clang on macOS. |
 | Git and network | Needed the first time you configure, to fetch Luau `0.730`. Not needed if you point the build at a local Luau tree. |
 
 ## Adding luna with FetchContent
@@ -50,6 +50,7 @@ The development targets and bundled archive default to off when luna is added as
 | `LUNA_BUILD_TESTING` | `ON` | Builds `luna_tests` and `luna_boundary` and registers them with CTest |
 | `LUNA_BUILD_APP` | `ON` | Builds `LunaApp`, the smallest example program |
 | `LUNA_BUILD_BENCH` | `ON` | Builds `LunaBench`, the benchmarks |
+| `LUNA_BUILD_FUZZ` | `OFF` | Builds an optional libFuzzer target with Clang, or a standalone deterministic smoke test with other compilers |
 | `LUNA_BUILD_DEMO` | `ON` on Windows, `OFF` elsewhere | Builds `LunaDemo` and `LunaDemoSelfTest`. Needs Dear ImGui. |
 | `LUNA_LUAU_VERSION` | `0.730` | The Luau tag to fetch |
 | `LUNA_LUAU_SOURCE` | empty | A Luau source tree to use instead of fetching one |
@@ -80,11 +81,19 @@ The path is saved in the build directory's `CMakeCache.txt`. If the tree moves o
 | `luna`, alias `luna::luna` | static library | The library |
 | `luna_bundled` | static library | luna and Luau merged, for programs built without CMake |
 | `luna_tests` | executable | The behaviour tests |
+| `luna_hardening` | executable | Resource limit, conversion, reentrancy and fairness regression checks |
+| `luna_fuzz` | executable (optional) | Binary, JSON and value-conversion fuzzing |
 | `luna_boundary` | executable | Compiles every public header on its own |
 | `LunaApp` | executable | The smallest complete program |
 | `LunaBench` | executable | Benchmarks with pass and fail limits |
 | `LunaDemo` | Windows executable | An interactive ImGui host |
 | `LunaDemoSelfTest` | executable | The demo's harness without a window, run by CTest |
+
+## Fuzzing and performance regression checks
+
+`-DLUNA_BUILD_FUZZ=ON` adds `luna_fuzz`. On GCC or MSVC, CTest runs 2,048 deterministic malformed-input cases. On Clang (outside MSVC) the target uses libFuzzer and can be run with `./build/luna_fuzz -max_total_time=60`. This adds no runtime dependency to luna.
+
+Release benchmarks write `build/bench-results.json`. Record a machine-specific baseline with `python tools/perf_snapshot.py --results build/bench-results.json --binary build/LunaBench --record bench/baseline.json` (use `LunaBench.exe` on Windows). Add `--baseline bench/baseline.json` to compare later builds, or `--strict` to fail on large regressions on the same platform. CI records benchmark results, executable size and measured build time without failing on machine-to-machine timing differences.
 
 ## Installing
 

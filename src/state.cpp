@@ -1321,6 +1321,28 @@ int LoadModule(lua_State *L) {
   }
   if (Error.empty() && !Source)
     Error = "module '" + Name + "' was not found";
+  if (Error.empty() && R && R->Settings.MaxModuleSourceBytes != 0 &&
+      Source->size() > R->Settings.MaxModuleSourceBytes)
+    Error = "module '" + Name + "' exceeds its source byte limit";
+  if (Error.empty() && R && R->Settings.MaxLoadedModules != 0 &&
+      R->ModuleCacheRef != LUA_NOREF) {
+    lua_rawgeti(L, LUA_REGISTRYINDEX, R->ModuleCacheRef);
+    lua_pushlstring(L, Name.data(), Name.size());
+    lua_rawget(L, -2);
+    const bool Cached = !lua_isnil(L, -1);
+    lua_pop(L, 1);
+    if (!Cached) {
+      std::size_t Loaded = 0;
+      lua_pushnil(L);
+      while (lua_next(L, -2) != 0) {
+        ++Loaded;
+        lua_pop(L, 1);
+      }
+      if (Loaded >= R->Settings.MaxLoadedModules)
+        Error = "the module count limit was reached";
+    }
+    lua_pop(L, 1);
+  }
   if (Error.empty() && !CompileInto(L, *Source, Name, Error))
     Error = Error.empty() ? "module '" + Name + "' did not compile" : Error;
   if (!Error.empty()) {
@@ -1381,20 +1403,38 @@ ResolveModuleFile(const std::filesystem::path &Root, std::string_view Name) {
   }
   return std::nullopt;
 }
+
+std::optional<std::string>
+ReadWhole(const std::filesystem::path &File, std::size_t MaxSourceBytes) {
+  std::ifstream Stream(File, std::ios::binary | std::ios::ate);
+  if (!Stream)
+    return std::nullopt;
+  const std::streampos End = Stream.tellg();
+  if (End < 0)
+    return std::nullopt;
+  const auto Bytes = static_cast<std::uintmax_t>(End);
+  if ((MaxSourceBytes != 0 && Bytes > MaxSourceBytes) ||
+      Bytes > static_cast<std::uintmax_t>(
+                  std::numeric_limits<std::streamsize>::max()) ||
+      Bytes > static_cast<std::uintmax_t>(
+                  std::numeric_limits<std::size_t>::max()))
+    return std::nullopt;
+  std::string Source(static_cast<std::size_t>(Bytes), '\0');
+  Stream.seekg(0);
+  if (!Source.empty() &&
+      !Stream.read(Source.data(), static_cast<std::streamsize>(Source.size())))
+    return std::nullopt;
+  return Source;
+}
 } // namespace detail
 
-ModuleLoader DirectoryLoader(std::filesystem::path Root) {
-  return [Root = std::move(Root)](
+ModuleLoader DirectoryLoader(std::filesystem::path Root,
+                             std::size_t MaxSourceBytes) {
+  return [Root = std::move(Root), MaxSourceBytes](
              std::string_view Name) -> std::optional<std::string> {
     const std::optional<std::filesystem::path> Found =
         detail::ResolveModuleFile(Root, Name);
-    if (!Found)
-      return std::nullopt;
-    std::ifstream File(*Found, std::ios::binary);
-    if (!File)
-      return std::nullopt;
-    return std::string(std::istreambuf_iterator<char>(File),
-                       std::istreambuf_iterator<char>());
+    return Found ? detail::ReadWhole(*Found, MaxSourceBytes) : std::nullopt;
   };
 }
 
@@ -2295,6 +2335,7 @@ std::vector<std::string> State::LoadedModules() const {
 namespace detail {
 struct WatchState {
   std::filesystem::path Root;
+  std::size_t MaxSourceBytes = 8u << 20;
   std::mutex Lock;
   struct Seen {
     std::filesystem::path File;
@@ -2304,9 +2345,11 @@ struct WatchState {
 };
 } // namespace detail
 
-ModuleWatcher::ModuleWatcher(std::filesystem::path Root)
+ModuleWatcher::ModuleWatcher(std::filesystem::path Root,
+                             std::size_t MaxSourceBytes)
     : Data(std::make_shared<detail::WatchState>()) {
   Data->Root = std::move(Root);
+  Data->MaxSourceBytes = MaxSourceBytes;
 }
 
 ModuleLoader ModuleWatcher::Loader() const {
@@ -2315,8 +2358,9 @@ ModuleLoader ModuleWatcher::Loader() const {
         detail::ResolveModuleFile(Data->Root, Name);
     if (!File)
       return std::nullopt;
-    std::ifstream Stream(*File, std::ios::binary);
-    if (!Stream)
+    std::optional<std::string> Source =
+        detail::ReadWhole(*File, Data->MaxSourceBytes);
+    if (!Source)
       return std::nullopt;
     std::error_code Ignored;
     const auto Written = std::filesystem::last_write_time(*File, Ignored);
@@ -2324,8 +2368,7 @@ ModuleLoader ModuleWatcher::Loader() const {
       std::lock_guard<std::mutex> Guard(Data->Lock);
       Data->Files[std::string(Name)] = detail::WatchState::Seen{*File, Written};
     }
-    return std::string(std::istreambuf_iterator<char>(Stream),
-                       std::istreambuf_iterator<char>());
+    return Source;
   };
 }
 
@@ -2535,17 +2578,10 @@ std::string FolderOf(std::string_view Key) {
                                          : std::string(Key.substr(0, Slash));
 }
 
-std::optional<std::string> ReadWhole(const std::filesystem::path &File) {
-  std::ifstream Stream(File, std::ios::binary);
-  if (!Stream)
-    return std::nullopt;
-  return std::string(std::istreambuf_iterator<char>(Stream),
-                     std::istreambuf_iterator<char>());
-}
-
 struct DirectoryState {
   std::filesystem::path Root;
   std::map<std::string, std::string> Aliases;
+  std::size_t MaxSourceBytes = 8u << 20;
   std::mutex Lock;
   // Keys this resolver produced, and whether each is a folder's init.luau,
   // so a relative name asked from one resolves against the right folder.
@@ -2555,10 +2591,12 @@ struct DirectoryState {
 } // namespace detail
 
 ModuleResolver DirectoryResolver(std::filesystem::path Root,
-                                 std::map<std::string, std::string> Aliases) {
+                                 std::map<std::string, std::string> Aliases,
+                                 std::size_t MaxSourceBytes) {
   auto Shared = std::make_shared<detail::DirectoryState>();
   Shared->Root = std::move(Root);
   Shared->Aliases = std::move(Aliases);
+  Shared->MaxSourceBytes = MaxSourceBytes;
   ModuleResolver Resolver;
   Resolver.Resolve = [Shared](std::string_view Name, std::string_view From)
       -> std::optional<std::string> {
@@ -2584,7 +2622,8 @@ ModuleResolver DirectoryResolver(std::filesystem::path Root,
   Resolver.Load = [Shared](std::string_view Key) -> std::optional<std::string> {
     const std::optional<std::filesystem::path> File =
         detail::ResolveModuleFile(Shared->Root, Key);
-    return File ? detail::ReadWhole(*File) : std::nullopt;
+    return File ? detail::ReadWhole(*File, Shared->MaxSourceBytes)
+                : std::nullopt;
   };
   return Resolver;
 }
@@ -2653,13 +2692,15 @@ ModuleResolver ChainResolvers(std::vector<ModuleResolver> Chain) {
 
 ModuleResolver
 ModuleWatcher::Resolver(std::map<std::string, std::string> Aliases) const {
-  ModuleResolver Resolver = DirectoryResolver(Data->Root, std::move(Aliases));
+  ModuleResolver Resolver =
+      DirectoryResolver(Data->Root, std::move(Aliases), Data->MaxSourceBytes);
   Resolver.Load = [Data = Data](std::string_view Key) -> std::optional<std::string> {
     const std::optional<std::filesystem::path> File =
         detail::ResolveModuleFile(Data->Root, Key);
     if (!File)
       return std::nullopt;
-    std::optional<std::string> Source = detail::ReadWhole(*File);
+    std::optional<std::string> Source =
+        detail::ReadWhole(*File, Data->MaxSourceBytes);
     if (!Source)
       return std::nullopt;
     std::error_code Ignored;

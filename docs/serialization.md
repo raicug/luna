@@ -28,7 +28,7 @@ const luna::Outcome<luna::OwnedValue> parsed = luna::FromJson(R"({"a": [1, 2]})"
 | --- | --- |
 | `Serialize(value[, options])` | The binary form of an `OwnedValue` |
 | `Deserialize(bytes[, options])` | The `OwnedValue` back |
-| `ToJson(value[, pretty])` | JSON text. `pretty` adds new lines and two-space indents. |
+| `ToJson(value[, pretty[, options]])` | JSON text. `pretty` adds new lines and two-space indents; options can limit output size. |
 | `FromJson(text)` | The value JSON describes |
 | `RegisterSerialization(registry[, options])` | Registers the `serialize` library for scripts |
 
@@ -62,6 +62,8 @@ Two bytes, `LS`, then a version byte, then one value: `nil`, a boolean, a number
 | `DecodeInstance` | none | Rebuilds an instance from its class name and those bytes, or returns nothing to refuse |
 | `MaxDepth` | 64 | How deep tables may nest |
 | `MaxDecodeBytes` | 0, unlimited | Maximum binary input bytes accepted |
+| `MaxEncodeBytes` | 0, unlimited | Maximum binary output bytes written |
+| `MaxJsonOutputBytes` | 0, unlimited | Maximum JSON output bytes written, including escaping |
 | `MaxJsonBytes` | 0, unlimited | Maximum JSON input bytes accepted |
 | `MaxJsonElements` | 0, unlimited | Maximum JSON values parsed, including the root |
 

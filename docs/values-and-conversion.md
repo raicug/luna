@@ -109,6 +109,7 @@ Tables are copy-on-write. Copying an `OwnedValue` is cheap, and adding to a copy
 | `KeyCount()`, `KeyAt(i)`, `KeyValue(i)` | Numeric and boolean keys and their values |
 | `SetKey(key, value)` | Adds or replaces a numeric or boolean key |
 | `AsTable()` | The table itself, as an `OwnedTable` with `Items`, `Fields` and `Keys` |
+| `FromTable(OwnedTable)` | Creates a table from pre-collected entries, without repeated searches; callers should supply unique keys |
 | `AsInstance()` | For an instance: its class name, its `tostring` text, whether it is still usable, and the object when the host shares it |
 
 ### What a script value becomes
@@ -121,7 +122,7 @@ Tables are copy-on-write. Copying an `OwnedValue` is cheap, and adding to a copy
 | an instance the script owns, or a borrowed one | a description: class name, text and address. It cannot go back into a script. |
 | a function, a thread | its category only |
 
-Tables nest at most 32 deep when read this way. A deeper table, or one that contains itself, reads as empty past that depth. Multiple references to the same completed subtable share one host-owned table rather than duplicating its contents. `StateOptions` provides byte and element limits on conversions, separate from the VM's memory limit. To save a script's values exactly, use [serialization](serialization.md).
+Tables nest at most 32 deep when read this way. A deeper table, or one that contains itself, reads as empty past that depth by default. With `StateOptions::StrictValueConversion = true`, these cases return errors instead of losing data. Multiple references to the same completed subtable share one host-owned table rather than duplicating its contents. `StateOptions` provides byte and element limits on conversions, separate from the VM's memory limit. To save a script's values exactly, use [serialization](serialization.md).
 
 Passing an instance of a class that was never registered into a script fails the call with `an instance of a class that is not registered cannot be passed to Lua`.
 

@@ -142,6 +142,11 @@ struct StateOptions {
   // Zero disables either limit.
   std::size_t MaxConversionBytes = 64u << 20;
   std::size_t MaxConversionValues = 65536;
+  // A cycle or depth cutoff becomes an error rather than an empty table.
+  bool StrictValueConversion = false;
+  // Optional bounds for module loading. Zero disables the limit.
+  std::size_t MaxModuleSourceBytes = 0;
+  std::size_t MaxLoadedModules = 0;
 };
 
 // Returns the source of the module a script asked for with require(Name), or
@@ -154,7 +159,9 @@ using ModuleLoader =
 // Root/ui/menu.luau, Root/ui/menu.lua and Root/ui/menu/init.luau, in that
 // order. A leading "./" is ignored; an absolute path, a backslash or a ".."
 // segment finds nothing, so a script cannot read outside Root.
-[[nodiscard]] ModuleLoader DirectoryLoader(std::filesystem::path Root);
+[[nodiscard]] ModuleLoader
+DirectoryLoader(std::filesystem::path Root,
+                std::size_t MaxSourceBytes = 8u << 20);
 
 // Turns what a script passes to require into a module, in two steps. Resolve
 // maps the name, asked from the chunk named From (the requiring module's key,
@@ -179,7 +186,8 @@ struct ModuleResolver {
 // outside Root.
 [[nodiscard]] ModuleResolver
 DirectoryResolver(std::filesystem::path Root,
-                  std::map<std::string, std::string> Aliases = {});
+                  std::map<std::string, std::string> Aliases = {},
+                  std::size_t MaxSourceBytes = 8u << 20);
 
 // Modules held in memory, by key, with names resolved as DirectoryResolver
 // does.
@@ -199,7 +207,8 @@ MapResolver(std::map<std::string, std::string> Sources);
 // Copies share what they remember.
 class ModuleWatcher {
 public:
-  explicit ModuleWatcher(std::filesystem::path Root);
+  explicit ModuleWatcher(std::filesystem::path Root,
+                         std::size_t MaxSourceBytes = 8u << 20);
   [[nodiscard]] ModuleLoader Loader() const;
   // A DirectoryResolver over the same folder, for SetModuleResolver.
   [[nodiscard]] ModuleResolver

@@ -24,11 +24,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - name: linux-gcc-release
+            cc: gcc
+            cxx: g++
+            config: Release
+            args: ""
           - name: linux-gcc-asan-ubsan
             cc: gcc
             cxx: g++
             config: Debug
-            args: -DLUNA_SANITIZE=address,undefined
+            args: -DLUNA_SANITIZE=address,undefined -DLUNA_BUILD_FUZZ=ON
           - name: linux-clang-release
             cc: clang
             cxx: clang++
@@ -54,23 +59,36 @@ jobs:
           -DLUNA_BUILD_APP=OFF ${{ matrix.args }}
 
       - name: Build
-        run: cmake --build build
+        run: |
+          start=$SECONDS
+          cmake --build build
+          echo "$((SECONDS - start))" > build/build-seconds.txt
 
       - name: Test
         run: ctest --test-dir build -C ${{ matrix.config }} --output-on-failure -E luna_bench
 
-      # Reported but not blocking until the OwnedValue table gate is resolved.
+      # Timing measurements vary between CI machines; the comparison reports
+      # potential regressions without blocking the compiler and sanitizer tests.
       - name: Benchmarks
         if: matrix.config == 'Release'
         continue-on-error: true
         run: ctest --test-dir build -C Release --output-on-failure -R luna_bench
+
+      - name: Performance snapshot
+        if: matrix.config == 'Release'
+        run: >
+          python3 tools/perf_snapshot.py --results build/bench-results.json
+          --binary build/LunaBench --build-seconds-file build/build-seconds.txt
+          --baseline bench/baseline.json --record build/perf-snapshot.json
 
       - name: Archive benchmark results
         if: matrix.config == 'Release' && always()
         uses: actions/upload-artifact@v4
         with:
           name: bench-${{ matrix.name }}
-          path: build/bench-results.json
+          path: |
+            build/bench-results.json
+            build/perf-snapshot.json
           if-no-files-found: ignore
 
       # Reuses the Release build above instead of compiling a second time.
@@ -101,7 +119,7 @@ jobs:
             args: ""
           - name: windows-msvc-asan
             config: Debug
-            args: -DLUNA_SANITIZE=address
+            args: -DLUNA_SANITIZE=address -DLUNA_BUILD_FUZZ=ON
     steps:
       - uses: actions/checkout@v4
       - uses: ilammy/msvc-dev-cmd@v1
@@ -112,7 +130,13 @@ jobs:
           -DLUNA_BUILD_APP=OFF -DLUNA_BUILD_DEMO=OFF ${{ matrix.args }}
 
       - name: Build
-        run: cmake --build build
+        run: |
+          $timer = [Diagnostics.Stopwatch]::StartNew()
+          cmake --build build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $timer.Stop()
+          $timer.Elapsed.TotalSeconds.ToString([Globalization.CultureInfo]::InvariantCulture) |
+            Set-Content build/build-seconds.txt
 
       - name: Test
         run: ctest --test-dir build -C ${{ matrix.config }} --output-on-failure -E luna_bench
@@ -122,10 +146,60 @@ jobs:
         continue-on-error: true
         run: ctest --test-dir build -C Release --output-on-failure -R luna_bench
 
+      - name: Performance snapshot
+        if: matrix.config == 'Release'
+        run: >
+          python tools/perf_snapshot.py --results build/bench-results.json
+          --binary build/LunaBench.exe --build-seconds-file build/build-seconds.txt
+          --baseline bench/baseline.json --record build/perf-snapshot.json
+
       - name: Archive benchmark results
         if: matrix.config == 'Release' && always()
         uses: actions/upload-artifact@v4
         with:
           name: bench-${{ matrix.name }}
-          path: build/bench-results.json
+          path: |
+            build/bench-results.json
+            build/perf-snapshot.json
+          if-no-files-found: ignore
+
+  macos:
+    name: macos-clang-release
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          -DLUNA_BUILD_APP=OFF -DLUNA_BUILD_DEMO=OFF
+
+      - name: Build
+        run: |
+          start=$SECONDS
+          cmake --build build
+          echo "$((SECONDS - start))" > build/build-seconds.txt
+
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure -E luna_bench
+
+      - name: Benchmarks
+        continue-on-error: true
+        run: ctest --test-dir build -C Release --output-on-failure -R luna_bench
+
+      - name: Performance snapshot
+        run: >
+          python3 tools/perf_snapshot.py --results build/bench-results.json
+          --binary build/LunaBench --build-seconds-file build/build-seconds.txt
+          --baseline bench/baseline.json --record build/perf-snapshot.json
+
+      - name: Archive benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-macos-clang-release
+          path: |
+            build/bench-results.json
+            build/perf-snapshot.json
           if-no-files-found: ignore

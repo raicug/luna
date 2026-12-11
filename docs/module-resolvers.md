@@ -36,10 +36,10 @@ The key is what the module is called everywhere: the `require` cache, `LoadedMod
 
 | Call | What it resolves |
 | --- | --- |
-| `DirectoryResolver(root[, aliases])` | Files under `root`; see below |
+| `DirectoryResolver(root[, aliases[, maxBytes]])` | Files under `root`; 8 MiB source limit by default, configurable (0 means unlimited) |
 | `MapResolver(sources)` | Sources held in memory, keyed by name, with names resolved as `DirectoryResolver` does |
 | `ChainResolvers({...})` | Asks each resolver in turn. The resolver that claims a key also loads it; a key claimed by different resolvers is refused as ambiguous. |
-| `ModuleWatcher::Resolver([aliases])` | A `DirectoryResolver` whose loads the watcher records, for [hot reloading](hot-reloading.md#watching-files) |
+| `ModuleWatcher::Resolver([aliases])` | A `DirectoryResolver` whose loads the watcher records, for [hot reloading](hot-reloading.md#watching-files). The watcher's constructor accepts the same optional source byte limit. |
 
 ### DirectoryResolver
 

@@ -15,6 +15,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -35,24 +36,71 @@ enum Tag : unsigned char {
   kInstance = 6,
 };
 
-void PutVarint(std::string &Out, std::uint64_t Value) {
+bool Room(const std::string &Out, std::size_t Added,
+          const SerializeOptions &Options, std::string &Error) {
+  if (Options.MaxEncodeBytes != 0 &&
+      (Added > Options.MaxEncodeBytes ||
+       Out.size() > Options.MaxEncodeBytes - Added)) {
+    Error = "the encoded output exceeds its byte limit";
+    return false;
+  }
+  return true;
+}
+
+bool PutByte(std::string &Out, unsigned char Byte,
+             const SerializeOptions &Options, std::string &Error) {
+  if (!Room(Out, 1, Options, Error))
+    return false;
+  Out += static_cast<char>(Byte);
+  return true;
+}
+
+std::size_t VarintBytes(std::uint64_t Value) {
+  std::size_t Count = 1;
+  while (Value >= 0x80) {
+    Value >>= 7;
+    ++Count;
+  }
+  return Count;
+}
+
+bool PutVarint(std::string &Out, std::uint64_t Value,
+               const SerializeOptions &Options, std::string &Error) {
+  if (!Room(Out, VarintBytes(Value), Options, Error))
+    return false;
   while (Value >= 0x80) {
     Out += static_cast<char>((Value & 0x7F) | 0x80);
     Value >>= 7;
   }
   Out += static_cast<char>(Value);
+  return true;
 }
 
-void PutNumber(std::string &Out, double Value) {
+bool PutNumber(std::string &Out, double Value,
+               const SerializeOptions &Options, std::string &Error) {
+  if (!Room(Out, 8, Options, Error))
+    return false;
   std::uint64_t Bits = 0;
   std::memcpy(&Bits, &Value, sizeof(Bits));
   for (int Byte = 0; Byte < 8; ++Byte)
     Out += static_cast<char>((Bits >> (Byte * 8)) & 0xFF);
+  return true;
 }
 
-void PutString(std::string &Out, std::string_view Text) {
-  PutVarint(Out, Text.size());
+bool PutString(std::string &Out, std::string_view Text,
+               const SerializeOptions &Options, std::string &Error) {
+  const std::size_t Prefix = VarintBytes(Text.size());
+  if (!Room(Out, Prefix, Options, Error))
+    return false;
+  if (Options.MaxEncodeBytes != 0 &&
+      Text.size() > Options.MaxEncodeBytes - Out.size() - Prefix) {
+    Error = "the encoded output exceeds its byte limit";
+    return false;
+  }
+  if (!PutVarint(Out, Text.size(), Options, Error))
+    return false;
   Out.append(Text.data(), Text.size());
+  return true;
 }
 
 struct Cursor {
@@ -120,37 +168,37 @@ bool EncodeOwned(const OwnedValue &Value, std::string &Out,
   switch (Value.Kind()) {
   case ValueCategory::None:
   case ValueCategory::Nil:
-    Out += static_cast<char>(kNil);
-    return true;
+    return PutByte(Out, kNil, Options, Error);
   case ValueCategory::Boolean:
-    Out += static_cast<char>(Value.AsBoolean() ? kTrue : kFalse);
-    return true;
+    return PutByte(Out, Value.AsBoolean() ? kTrue : kFalse,
+                   Options, Error);
   case ValueCategory::Number:
-    Out += static_cast<char>(kNumber);
-    PutNumber(Out, Value.AsNumber());
-    return true;
+    return PutByte(Out, kNumber, Options, Error) &&
+           PutNumber(Out, Value.AsNumber(), Options, Error);
   case ValueCategory::String:
-    Out += static_cast<char>(kString);
-    PutString(Out, Value.AsString());
-    return true;
+    return PutByte(Out, kString, Options, Error) &&
+           PutString(Out, Value.AsString(), Options, Error);
   case ValueCategory::Table: {
     if (Depth >= Options.MaxDepth) {
       Error = "tables nest too deeply to serialize";
       return false;
     }
     const OwnedTable *Table = Value.AsTable();
-    Out += static_cast<char>(kTable);
-    PutVarint(Out, Table ? Table->Items.size() : 0);
+    if (!PutByte(Out, kTable, Options, Error) ||
+        !PutVarint(Out, Table ? Table->Items.size() : 0, Options, Error))
+      return false;
     if (Table)
       for (const OwnedValue &Item : Table->Items)
         if (!EncodeOwned(Item, Out, Options, Depth + 1, Error))
           return false;
-    PutVarint(Out, Table ? Table->Fields.size() + Table->Keys.size() : 0);
+    if (!PutVarint(Out, Table ? Table->Fields.size() + Table->Keys.size() : 0,
+                   Options, Error))
+      return false;
     if (Table) {
       for (const OwnedTable::Entry &Field : Table->Fields) {
-        Out += static_cast<char>(kString);
-        PutString(Out, Field.Key);
-        if (!EncodeOwned(Field.Value, Out, Options, Depth + 1, Error))
+        if (!PutByte(Out, kString, Options, Error) ||
+            !PutString(Out, Field.Key, Options, Error) ||
+            !EncodeOwned(Field.Value, Out, Options, Depth + 1, Error))
           return false;
       }
       for (const OwnedTable::KeyedEntry &Field : Table->Keys)
@@ -171,10 +219,9 @@ bool EncodeOwned(const OwnedValue &Value, std::string &Out,
                                               : std::string("a class"));
       return false;
     }
-    Out += static_cast<char>(kInstance);
-    PutString(Out, Ref->ClassName);
-    PutString(Out, *Bytes);
-    return true;
+    return PutByte(Out, kInstance, Options, Error) &&
+           PutString(Out, Ref->ClassName, Options, Error) &&
+           PutString(Out, *Bytes, Options, Error);
   }
   case ValueCategory::Function:
     Error = "cannot serialize a function";
@@ -224,36 +271,60 @@ bool DecodeOwned(Cursor &In, OwnedValue &Out, const SerializeOptions &Options,
     std::uint64_t Items = 0;
     if (!In.Count(Items))
       break;
-    Out = OwnedValue::Table();
+    OwnedTable Table;
+    Table.Items.reserve(static_cast<std::size_t>(Items));
     for (std::uint64_t Index = 0; Index < Items; ++Index) {
       OwnedValue Item;
       if (!DecodeOwned(In, Item, Options, Depth + 1, Error))
         return false;
-      Out.Append(std::move(Item));
+      Table.Items.push_back(std::move(Item));
     }
     std::uint64_t Pairs = 0;
     if (!In.Count(Pairs))
       break;
+    std::unordered_map<std::string, std::size_t> Fields;
+    std::unordered_map<double, std::size_t> Numbers;
+    std::size_t Booleans[2] = {std::size_t(-1), std::size_t(-1)};
     for (std::uint64_t Index = 0; Index < Pairs; ++Index) {
       OwnedValue Key;
       OwnedValue Field;
       if (!DecodeOwned(In, Key, Options, Depth + 1, Error) ||
           !DecodeOwned(In, Field, Options, Depth + 1, Error))
         return false;
-      if (Key.Kind() == ValueCategory::String)
-        Out.SetField(Key.AsString(), std::move(Field));
-      else if (Key.Kind() == ValueCategory::Number ||
-               Key.Kind() == ValueCategory::Boolean) {
-        if (Key.IsNumber() && std::isnan(Key.AsNumber())) {
+      if (Key.IsString()) {
+        const std::string Name(Key.AsString());
+        const auto [Found, Added] =
+            Fields.emplace(Name, Table.Fields.size());
+        if (Added)
+          Table.Fields.push_back({Name, std::move(Field)});
+        else
+          Table.Fields[Found->second].Value = std::move(Field);
+      } else if (Key.IsNumber()) {
+        const double Number = Key.AsNumber();
+        if (std::isnan(Number)) {
           Error = "a table key cannot be NaN";
           return false;
         }
-        Out.SetKey(std::move(Key), std::move(Field));
+        const auto [Found, Added] =
+            Numbers.emplace(Number, Table.Keys.size());
+        if (Added)
+          Table.Keys.push_back({std::move(Key), std::move(Field)});
+        else
+          Table.Keys[Found->second].Value = std::move(Field);
+      } else if (Key.IsBoolean()) {
+        const int Boolean = Key.AsBoolean() ? 1 : 0;
+        if (Booleans[Boolean] == std::size_t(-1)) {
+          Booleans[Boolean] = Table.Keys.size();
+          Table.Keys.push_back({std::move(Key), std::move(Field)});
+        } else {
+          Table.Keys[Booleans[Boolean]].Value = std::move(Field);
+        }
       } else {
         Error = "a table key is not a string, number or boolean";
         return false;
       }
     }
+    Out = OwnedValue::FromTable(std::move(Table));
     return true;
   }
   case kInstance: {
@@ -286,21 +357,18 @@ bool EncodeLua(lua_State *L, int Index, std::string &Out,
                std::string &Error) {
   switch (lua_type(L, Index)) {
   case LUA_TNIL:
-    Out += static_cast<char>(kNil);
-    return true;
+    return PutByte(Out, kNil, Options, Error);
   case LUA_TBOOLEAN:
-    Out += static_cast<char>(lua_toboolean(L, Index) ? kTrue : kFalse);
-    return true;
+    return PutByte(Out, lua_toboolean(L, Index) ? kTrue : kFalse,
+                   Options, Error);
   case LUA_TNUMBER:
-    Out += static_cast<char>(kNumber);
-    PutNumber(Out, lua_tonumber(L, Index));
-    return true;
+    return PutByte(Out, kNumber, Options, Error) &&
+           PutNumber(Out, lua_tonumber(L, Index), Options, Error);
   case LUA_TSTRING: {
     std::size_t Length = 0;
     const char *Text = lua_tolstring(L, Index, &Length);
-    Out += static_cast<char>(kString);
-    PutString(Out, std::string_view(Text, Length));
-    return true;
+    return PutByte(Out, kString, Options, Error) &&
+           PutString(Out, std::string_view(Text, Length), Options, Error);
   }
   case LUA_TUSERDATA: {
     const Object *Instance = CheckedObject(L, Index);
@@ -328,8 +396,9 @@ bool EncodeLua(lua_State *L, int Index, std::string &Out,
     const int Table = Index < 0 ? lua_gettop(L) + Index + 1 : Index;
     Path.push_back(Identity);
     const int Length = static_cast<int>(lua_objlen(L, Table));
-    Out += static_cast<char>(kTable);
-    PutVarint(Out, static_cast<std::uint64_t>(Length));
+    if (!PutByte(Out, kTable, Options, Error) ||
+        !PutVarint(Out, static_cast<std::uint64_t>(Length), Options, Error))
+      return false;
     for (int Position = 1; Position <= Length; ++Position) {
       lua_rawgeti(L, Table, Position);
       const bool Ok = EncodeLua(L, -1, Out, Options, Path, Error);
@@ -364,7 +433,9 @@ bool EncodeLua(lua_State *L, int Index, std::string &Out,
       }
       lua_pop(L, 1);
     }
-    PutVarint(Out, Pairs);
+    if (!PutVarint(Out, Pairs, Options, Error) ||
+        !Room(Out, Rest.size(), Options, Error))
+      return false;
     Out += Rest;
     Path.pop_back();
     return true;
@@ -523,48 +594,70 @@ bool ValidUtf8(std::string_view Text) noexcept {
   return true;
 }
 
-void PutJsonString(std::string &Out, std::string_view Text) {
-  Out += '"';
+bool AppendJson(std::string &Out, std::string_view Text,
+                const SerializeOptions &Options, std::string &Error) {
+  if (Options.MaxJsonOutputBytes != 0 &&
+      (Text.size() > Options.MaxJsonOutputBytes ||
+       Out.size() > Options.MaxJsonOutputBytes - Text.size())) {
+    Error = "JSON output exceeds its byte limit";
+    return false;
+  }
+  Out.append(Text.data(), Text.size());
+  return true;
+}
+
+bool PutJsonString(std::string &Out, std::string_view Text,
+                   const SerializeOptions &Options, std::string &Error) {
+  if (!AppendJson(Out, "\"", Options, Error))
+    return false;
   for (const char Raw : Text) {
     const auto Character = static_cast<unsigned char>(Raw);
     switch (Character) {
     case '"':
-      Out += "\\\"";
+      if (!AppendJson(Out, "\\\"", Options, Error))
+        return false;
       break;
     case '\\':
-      Out += "\\\\";
+      if (!AppendJson(Out, "\\\\", Options, Error))
+        return false;
       break;
     case '\n':
-      Out += "\\n";
+      if (!AppendJson(Out, "\\n", Options, Error))
+        return false;
       break;
     case '\r':
-      Out += "\\r";
+      if (!AppendJson(Out, "\\r", Options, Error))
+        return false;
       break;
     case '\t':
-      Out += "\\t";
+      if (!AppendJson(Out, "\\t", Options, Error))
+        return false;
       break;
     default:
       if (Character < 0x20) {
         char Escape[8];
         std::snprintf(Escape, sizeof(Escape), "\\u%04x", Character);
-        Out += Escape;
-      } else {
-        Out += Raw;
+        if (!AppendJson(Out, Escape, Options, Error))
+          return false;
+      } else if (!AppendJson(Out, std::string_view(&Raw, 1), Options, Error)) {
+        return false;
       }
     }
   }
-  Out += '"';
+  return AppendJson(Out, "\"", Options, Error);
 }
 
-void NewLine(std::string &Out, bool Pretty, std::size_t Depth) {
+bool NewLine(std::string &Out, bool Pretty, std::size_t Depth,
+             const SerializeOptions &Options, std::string &Error) {
   if (!Pretty)
-    return;
-  Out += '\n';
-  Out.append(Depth * 2, ' ');
+    return true;
+  const std::string Indent = "\n" + std::string(Depth * 2, ' ');
+  return AppendJson(Out, Indent, Options, Error);
 }
 
 bool WriteJson(const OwnedValue &Value, std::string &Out, bool Pretty,
-               std::size_t Depth, std::string &Error) {
+               std::size_t Depth, const SerializeOptions &Options,
+               std::string &Error) {
   if (Depth > 256) {
     Error = "tables nest too deeply for JSON";
     return false;
@@ -572,11 +665,10 @@ bool WriteJson(const OwnedValue &Value, std::string &Out, bool Pretty,
   switch (Value.Kind()) {
   case ValueCategory::None:
   case ValueCategory::Nil:
-    Out += "null";
-    return true;
+    return AppendJson(Out, "null", Options, Error);
   case ValueCategory::Boolean:
-    Out += Value.AsBoolean() ? "true" : "false";
-    return true;
+    return AppendJson(Out, Value.AsBoolean() ? "true" : "false",
+                      Options, Error);
   case ValueCategory::Number: {
     const double Number = Value.AsNumber();
     if (!std::isfinite(Number)) {
@@ -594,38 +686,38 @@ bool WriteJson(const OwnedValue &Value, std::string &Out, bool Pretty,
       Error = "JSON number cannot be formatted";
       return false;
     }
-    Out.append(Buffer, Printed.ptr);
-    return true;
+    return AppendJson(Out, std::string_view(Buffer, Printed.ptr - Buffer),
+                      Options, Error);
   }
   case ValueCategory::String:
     if (!ValidUtf8(Value.AsString())) {
       Error = "JSON text contains invalid UTF-8";
       return false;
     }
-    PutJsonString(Out, Value.AsString());
-    return true;
+    return PutJsonString(Out, Value.AsString(), Options, Error);
   case ValueCategory::Table: {
     const OwnedTable *Table = Value.AsTable();
     const bool HasFields =
         Table && (!Table->Fields.empty() || !Table->Keys.empty());
     if (!HasFields) {
-      Out += '[';
+      if (!AppendJson(Out, "[", Options, Error))
+        return false;
       bool First = true;
       if (Table)
         for (const OwnedValue &Item : Table->Items) {
-          if (!First)
-            Out += ',';
+          if ((!First && !AppendJson(Out, ",", Options, Error)) ||
+              !NewLine(Out, Pretty, Depth + 1, Options, Error))
+            return false;
           First = false;
-          NewLine(Out, Pretty, Depth + 1);
-          if (!WriteJson(Item, Out, Pretty, Depth + 1, Error))
+          if (!WriteJson(Item, Out, Pretty, Depth + 1, Options, Error))
             return false;
         }
-      if (!First)
-        NewLine(Out, Pretty, Depth);
-      Out += ']';
-      return true;
+      if (!First && !NewLine(Out, Pretty, Depth, Options, Error))
+        return false;
+      return AppendJson(Out, "]", Options, Error);
     }
-    Out += '{';
+    if (!AppendJson(Out, "{", Options, Error))
+      return false;
     bool First = true;
     std::unordered_set<std::string> Names;
     auto Member = [&](std::string_view Key, const OwnedValue &Field) {
@@ -637,13 +729,13 @@ bool WriteJson(const OwnedValue &Value, std::string &Out, bool Pretty,
         Error = "JSON table keys collide after conversion to strings";
         return false;
       }
-      if (!First)
-        Out += ',';
+      if ((!First && !AppendJson(Out, ",", Options, Error)) ||
+          !NewLine(Out, Pretty, Depth + 1, Options, Error) ||
+          !PutJsonString(Out, Key, Options, Error) ||
+          !AppendJson(Out, Pretty ? ": " : ":", Options, Error))
+        return false;
       First = false;
-      NewLine(Out, Pretty, Depth + 1);
-      PutJsonString(Out, Key);
-      Out += Pretty ? ": " : ":";
-      return WriteJson(Field, Out, Pretty, Depth + 1, Error);
+      return WriteJson(Field, Out, Pretty, Depth + 1, Options, Error);
     };
     for (std::size_t Index = 0; Index < Table->Items.size(); ++Index)
       if (!Member(std::to_string(Index + 1), Table->Items[Index]))
@@ -663,9 +755,8 @@ bool WriteJson(const OwnedValue &Value, std::string &Out, bool Pretty,
       if (!Member(Name, Field.Value))
         return false;
     }
-    NewLine(Out, Pretty, Depth);
-    Out += '}';
-    return true;
+    return NewLine(Out, Pretty, Depth, Options, Error) &&
+           AppendJson(Out, "}", Options, Error);
   }
   default:
     Error = std::string("JSON has no form for a ") +
@@ -813,10 +904,13 @@ struct JsonParser {
     const char Character = Text[At];
     if (Character == '{') {
       ++At;
-      Out = OwnedValue::Table();
+      OwnedTable Table;
+      Table.Fields.reserve(8);
+      std::unordered_map<std::string, std::size_t> Fields;
       Space();
       if (At < Text.size() && Text[At] == '}') {
         ++At;
+        Out = OwnedValue::FromTable(std::move(Table));
         return true;
       }
       for (;;) {
@@ -834,8 +928,14 @@ struct JsonParser {
         if (!Value(Field, Depth + 1))
           return false;
         if (Field.Kind() != ValueCategory::Nil &&
-            Field.Kind() != ValueCategory::None)
-          Out.SetField(Key, std::move(Field));
+            Field.Kind() != ValueCategory::None) {
+          const auto [Found, Added] =
+              Fields.emplace(Key, Table.Fields.size());
+          if (Added)
+            Table.Fields.push_back({std::move(Key), std::move(Field)});
+          else
+            Table.Fields[Found->second].Value = std::move(Field);
+        }
         Space();
         if (At < Text.size() && Text[At] == ',') {
           ++At;
@@ -843,6 +943,7 @@ struct JsonParser {
         }
         if (At < Text.size() && Text[At] == '}') {
           ++At;
+          Out = OwnedValue::FromTable(std::move(Table));
           return true;
         }
         return Fail("a ',' or '}' is missing");
@@ -850,17 +951,19 @@ struct JsonParser {
     }
     if (Character == '[') {
       ++At;
-      Out = OwnedValue::Table();
+      OwnedTable Table;
+      Table.Items.reserve(8);
       Space();
       if (At < Text.size() && Text[At] == ']') {
         ++At;
+        Out = OwnedValue::FromTable(std::move(Table));
         return true;
       }
       for (;;) {
         OwnedValue Item;
         if (!Value(Item, Depth + 1))
           return false;
-        Out.Append(std::move(Item));
+        Table.Items.push_back(std::move(Item));
         Space();
         if (At < Text.size() && Text[At] == ',') {
           ++At;
@@ -868,6 +971,7 @@ struct JsonParser {
         }
         if (At < Text.size() && Text[At] == ']') {
           ++At;
+          Out = OwnedValue::FromTable(std::move(Table));
           return true;
         }
         return Fail("a ',' or ']' is missing");
@@ -955,8 +1059,9 @@ bool ReadForJson(lua_State *L, int Index, OwnedValue &Out,
   }
   const int Table = Index < 0 ? lua_gettop(L) + Index + 1 : Index;
   Path.push_back(Identity);
-  Out = OwnedValue::Table();
+  OwnedTable Result;
   const int Length = static_cast<int>(lua_objlen(L, Table));
+  Result.Items.reserve(static_cast<std::size_t>(Length));
   for (int Position = 1; Position <= Length; ++Position) {
     lua_rawgeti(L, Table, Position);
     OwnedValue Item;
@@ -964,7 +1069,7 @@ bool ReadForJson(lua_State *L, int Index, OwnedValue &Out,
     lua_pop(L, 1);
     if (!Ok)
       return false;
-    Out.Append(std::move(Item));
+    Result.Items.push_back(std::move(Item));
   }
   lua_pushnil(L);
   while (lua_next(L, Table) != 0) {
@@ -994,13 +1099,14 @@ bool ReadForJson(lua_State *L, int Index, OwnedValue &Out,
         return false;
       }
       if (Kind == LUA_TSTRING)
-        Out.SetField(Name, std::move(Field));
+        Result.Fields.push_back({std::move(Name), std::move(Field)});
       else
-        Out.SetKey(std::move(Key), std::move(Field));
+        Result.Keys.push_back({std::move(Key), std::move(Field)});
     }
     lua_pop(L, 1);
   }
   Path.pop_back();
+  Out = OwnedValue::FromTable(std::move(Result));
   return true;
 }
 
@@ -1045,7 +1151,8 @@ Outcome<std::string> Serialize(const OwnedValue &Value,
   std::string Out(detail::kMagic, 2);
   Out += static_cast<char>(detail::kVersion);
   std::string Error;
-  if (!detail::EncodeOwned(Value, Out, Options, 0, Error))
+  if (!detail::Room(Out, 0, Options, Error) ||
+      !detail::EncodeOwned(Value, Out, Options, 0, Error))
     return Outcome<std::string>(
         ErrorDiagnostic(ErrorCategory::Runtime, std::move(Error)));
   return Outcome<std::string>(std::move(Out));
@@ -1072,10 +1179,11 @@ Outcome<OwnedValue> Deserialize(std::string_view Bytes,
   return Outcome<OwnedValue>(std::move(Value));
 }
 
-Outcome<std::string> ToJson(const OwnedValue &Value, bool Pretty) {
+Outcome<std::string> ToJson(const OwnedValue &Value, bool Pretty,
+                            const SerializeOptions &Options) {
   std::string Out;
   std::string Error;
-  if (!detail::WriteJson(Value, Out, Pretty, 0, Error))
+  if (!detail::WriteJson(Value, Out, Pretty, 0, Options, Error))
     return Outcome<std::string>(
         ErrorDiagnostic(ErrorCategory::Runtime, std::move(Error)));
   return Outcome<std::string>(std::move(Out));
@@ -1114,7 +1222,8 @@ RegistrationResult RegisterSerialization(BindingRegistry Registry,
                           Out += static_cast<char>(detail::kVersion);
                           std::vector<const void *> Path;
                           std::string Error;
-                          if (!detail::EncodeLua(L, 1, Out, *Shared, Path,
+                          if (!detail::Room(Out, 0, *Shared, Error) ||
+                              !detail::EncodeLua(L, 1, Out, *Shared, Path,
                                                  Error))
                             throw std::runtime_error(Error);
                           return Out;
@@ -1124,7 +1233,7 @@ RegistrationResult RegisterSerialization(BindingRegistry Registry,
                           return detail::Decoded{std::move(Bytes), Shared};
                         })
       .RegisterFunction("tojson",
-                        [](ArgumentPack Rest) {
+                        [Shared](ArgumentPack Rest) {
                           auto *L = static_cast<lua_State *>(Rest.GetVM());
                           if (Rest.Empty())
                             throw std::runtime_error("a value to write is missing");
@@ -1135,7 +1244,7 @@ RegistrationResult RegisterSerialization(BindingRegistry Registry,
                           if (!detail::ReadForJson(L, 1, Read, Path, Error))
                             throw std::runtime_error(Error);
                           Outcome<std::string> Text =
-                              ToJson(Read, Pretty);
+                              ToJson(Read, Pretty, *Shared);
                           if (!Text)
                             throw std::runtime_error(Text.Message());
                           return std::move(Text).Value();

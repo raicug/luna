@@ -58,7 +58,13 @@ It is off by default (0). On, it costs one counter decrement per safepoint.
 
 ## Host-side value conversion limits
 
-`StateOptions::MaxConversionBytes` and `MaxConversionValues` bound the approximate bytes and number of value nodes converted between Luau and host-owned `OwnedValue` data, independently of Luau's allocator. They default to 64 MiB and 65,536 values per conversion. Set either to zero to disable its limit. Shared subtables are converted once, while cycles and tables deeper than 32 levels are represented as empty at the cycle or depth boundary. A conversion that exceeds a limit fails with a diagnostic.
+`StateOptions::MaxConversionBytes` and `MaxConversionValues` bound the approximate bytes and number of value nodes converted between Luau and host-owned `OwnedValue` data, independently of Luau's allocator. They default to 64 MiB and 65,536 values per conversion. Set either to zero to disable its limit. Shared subtables are converted once. By default, cycles and tables deeper than 32 levels are represented as empty at the cutoff. Set `StateOptions::StrictValueConversion = true` to reject these cases instead, returning a diagnostic rather than silently truncating data. A conversion that exceeds the memory or element limits also fails with a diagnostic.
+
+## Module and encoded output limits
+
+`StateOptions::MaxModuleSourceBytes` rejects source returned by a custom module loader when it is larger than the configured number of bytes. `MaxLoadedModules` caps how many distinct successfully loaded modules may be cached. Both default to zero (unlimited). Files read by `DirectoryLoader`, `DirectoryResolver` and `ModuleWatcher` have an independent configurable 8 MiB default cap, applied before allocating the file buffer. Set the file-loader limit to zero to disable it.
+
+`SerializeOptions::MaxEncodeBytes` and `MaxJsonOutputBytes` cap binary and JSON output bytes, including escape expansion. Both default to zero (unlimited), and apply to the script serialization library when passed to `RegisterSerialization`.
 
 ## The memory limit
 

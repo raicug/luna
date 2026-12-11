@@ -30,11 +30,13 @@ struct ReadContext {
   std::size_t Values = 0;
   std::size_t MaxBytes = 64u << 20;
   std::size_t MaxValues = 65536;
+  bool Strict = false;
 
   explicit ReadContext(lua_State *L) {
     if (const Runtime *R = RuntimeFromLua(L)) {
       MaxBytes = R->Settings.MaxConversionBytes;
       MaxValues = R->Settings.MaxConversionValues;
+      Strict = R->Settings.StrictValueConversion;
     }
   }
 
@@ -108,8 +110,11 @@ OwnedValue ReadOwnedInner(lua_State *L, int Index, int Depth,
     return OwnedValue::FromOpaque(ValueCategory::Thread);
 
   case LUA_TTABLE: {
-    if (Depth >= kMaxDepth)
+    if (Depth >= kMaxDepth) {
+      if (Context.Strict)
+        throw MarshalError("a table exceeds the value conversion depth limit");
       return OwnedValue::Table();
+    }
     if (!lua_checkstack(L, 3))
       throw MarshalError("the Lua stack is full during value conversion");
 
@@ -120,20 +125,25 @@ OwnedValue ReadOwnedInner(lua_State *L, int Index, int Depth,
     if (const auto Found = Context.Ready.find(Identity);
         Found != Context.Ready.end())
       return Found->second;
-    if (!Context.Visiting.insert(Identity).second)
+    if (!Context.Visiting.insert(Identity).second) {
+      if (Context.Strict)
+        throw MarshalError("a table contains a reference cycle");
       return OwnedValue::Table();
+    }
 
     Context.ChargeBytes(sizeof(OwnedTable));
-    OwnedValue Result = OwnedValue::Table();
+    OwnedTable Table;
     // The sequence keeps its positions, holes included.
     const int Length = static_cast<int>(lua_objlen(L, Absolute));
     if (Context.MaxValues != 0 &&
         static_cast<std::size_t>(Length) >
             Context.MaxValues - std::min(Context.Values, Context.MaxValues))
       throw MarshalError("the value exceeds the host conversion element limit");
+    Table.Items.reserve(static_cast<std::size_t>(Length));
     for (int Position = 1; Position <= Length; ++Position) {
       lua_rawgeti(L, Absolute, Position);
-      Result.Append(ReadOwnedInner(L, lua_gettop(L), Depth + 1, Context));
+      Table.Items.push_back(
+          ReadOwnedInner(L, lua_gettop(L), Depth + 1, Context));
       lua_pop(L, 1);
     }
 
@@ -146,18 +156,23 @@ OwnedValue ReadOwnedInner(lua_State *L, int Index, int Depth,
         std::size_t KeyLength = 0;
         const char *Text = lua_tolstring(L, KeyIndex, &KeyLength);
         Context.ChargeBytes(KeyLength + sizeof(OwnedTable::Entry));
-        Result.SetField(std::string_view(Text, KeyLength),
-                        ReadOwnedInner(L, ValueIndex, Depth + 1, Context));
+        Table.Fields.push_back(
+            OwnedTable::Entry{std::string(Text, KeyLength),
+                              ReadOwnedInner(L, ValueIndex, Depth + 1, Context)});
       } else if (lua_type(L, KeyIndex) == LUA_TNUMBER) {
         const double Key = lua_tonumber(L, KeyIndex);
         const bool InSequence =
             Key >= 1.0 && Key <= Length && std::floor(Key) == Key;
         if (!InSequence)
-          Result.SetKey(OwnedValue::Number(Key),
-                        ReadOwnedInner(L, ValueIndex, Depth + 1, Context));
+          Table.Keys.push_back(
+              OwnedTable::KeyedEntry{OwnedValue::Number(Key),
+                                     ReadOwnedInner(L, ValueIndex, Depth + 1,
+                                                    Context)});
       } else if (lua_type(L, KeyIndex) == LUA_TBOOLEAN) {
-        Result.SetKey(OwnedValue::Boolean(lua_toboolean(L, KeyIndex) != 0),
-                      ReadOwnedInner(L, ValueIndex, Depth + 1, Context));
+        Table.Keys.push_back(
+            OwnedTable::KeyedEntry{
+                OwnedValue::Boolean(lua_toboolean(L, KeyIndex) != 0),
+                ReadOwnedInner(L, ValueIndex, Depth + 1, Context)});
       } else {
         throw MarshalError("a table key is not a string, number or boolean");
       }
@@ -165,6 +180,7 @@ OwnedValue ReadOwnedInner(lua_State *L, int Index, int Depth,
       lua_pop(L, 1);
     }
     Context.Visiting.erase(Identity);
+    OwnedValue Result = OwnedValue::FromTable(std::move(Table));
     Context.Ready.emplace(Identity, Result);
     return Result;
   }
@@ -187,6 +203,12 @@ OwnedValue OwnedValue::Table() {
   Table->Fields.reserve(16);
   Table->Items.reserve(8);
   Result.Data = std::move(Table);
+  return Result;
+}
+
+OwnedValue OwnedValue::FromTable(OwnedTable Table) {
+  OwnedValue Result;
+  Result.Data = std::make_shared<OwnedTable>(std::move(Table));
   return Result;
 }
 

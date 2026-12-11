@@ -6,6 +6,8 @@ temp/
 !/docs/*.md
 !/docs/**/*.md
 *.log
+__pycache__/
+*.pyc
 *.txt
 .config*
 !CMake*.txt

@@ -115,6 +115,8 @@ public:
   OwnedValue(const char *Value) : Data(std::string(Value ? Value : "")) {}
 
   static OwnedValue Table();
+  // Builds a table from already-collected entries, without repeated lookups.
+  static OwnedValue FromTable(OwnedTable Table);
   // An instance the host already holds a shared pointer to, by class token.
   static OwnedValue FromInstance(std::shared_ptr<void> Object,
                                  const void *TypeToken) {

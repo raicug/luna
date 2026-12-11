@@ -27,7 +27,7 @@ An interactive ImGui demo is included as a separate target that uses the library
 
 ## Build
 
-Needs a C++20 compiler and CMake 3.20 or newer. CI builds and tests MSVC on Windows and GCC and Clang on Linux, including AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer builds. macOS is not tested. Luau is fetched during configure; set `LUNA_LUAU_SOURCE` to use a local tree instead.
+Needs a C++20 compiler and CMake 3.20 or newer. CI builds and tests MSVC on Windows and GCC and Clang on Linux, including AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer builds. macOS Clang checks are also configured in CI. Luau is fetched during configure; set `LUNA_LUAU_SOURCE` to use a local tree instead.
 
 ```powershell
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -40,6 +40,8 @@ ctest --test-dir build
 | --- | --- |
 | `luna`, alias `luna::luna` | The static library |
 | `luna_tests` | Behaviour tests |
+| `luna_hardening` | Conversion, serialization and scheduler regression tests |
+| `luna_fuzz` (optional) | Malformed-input and conversion fuzzing |
 | `luna_boundary` | Compiles every public header on its own |
 | `LunaApp` | The smallest example program |
 | `LunaBench` | Benchmarks with limits |

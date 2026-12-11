@@ -26,6 +26,9 @@ struct SerializeOptions {
   std::size_t MaxDepth = 64;
   // Maximum bytes accepted by the binary decoder; zero is no limit.
   std::size_t MaxDecodeBytes = 0;
+  // Maximum binary and JSON output bytes. Zero disables either limit.
+  std::size_t MaxEncodeBytes = 0;
+  std::size_t MaxJsonOutputBytes = 0;
   // Optional JSON input byte and element limits.
   std::size_t MaxJsonBytes = 0;
   std::size_t MaxJsonElements = 0;
@@ -41,8 +44,9 @@ Deserialize(std::string_view Bytes, const SerializeOptions &Options = {});
 
 // A table with only a sequence is an array, anything else an object (its
 // sequence under "1", "2"...), an empty table []. Numbers must be finite.
-[[nodiscard]] Outcome<std::string> ToJson(const OwnedValue &Value,
-                                          bool Pretty = false);
+[[nodiscard]] Outcome<std::string>
+ToJson(const OwnedValue &Value, bool Pretty = false,
+       const SerializeOptions &Options = {});
 [[nodiscard]] Outcome<OwnedValue>
 FromJson(std::string_view Text, const SerializeOptions &Options = {});
 

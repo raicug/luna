@@ -37,9 +37,9 @@ Any callable with that shape works, so modules can come from files, an archive, 
 | `UnloadModule(name)` | Forgets a loaded module, so the next `require` runs it again. False if it was not loaded. Code that already holds its value keeps it. |
 | `LoadedModules()` | The modules `require` has loaded, in name order |
 | `ReloadModule(name[, mode])` | Runs a loaded module again; see [Hot reloading](hot-reloading.md) |
-| `luna::DirectoryLoader(root)` | A loader that reads files under `root` |
+| `luna::DirectoryLoader(root[, maxBytes])` | A loader that reads files under `root`; 8 MiB file-size limit by default |
 
-Cancelling a task while it is loading a module releases its loading claim, so another task can require the module again.
+Cancelling a task while it is loading a module releases its loading claim, so another task can require the module again. Set `StateOptions::MaxModuleSourceBytes` to reject oversized sources from any loader, or `MaxLoadedModules` to limit distinct cached modules. Both default to unlimited.
 
 Calling `SetModuleLoader` again replaces the loader and keeps the modules already loaded. `require` also shows up in `Symbols()` and the generated definitions.
 
