@@ -1,11 +1,11 @@
 name: release
 
-# Publishes a release whenever the version in CMakeLists.txt has no tag yet.
-# To ship one: bump project(Luna VERSION x.y.z) and push to main.
+# Publishes a new version when CMakeLists.txt is bumped on main.
+# Changing this workflow or dispatching it also refreshes existing release assets.
 on:
   push:
     branches: [main]
-    paths: [CMakeLists.txt]
+    paths: [CMakeLists.txt, ".github/workflows/release.yml"]
   workflow_dispatch:
 
 concurrency:
@@ -22,6 +22,8 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
       publish: ${{ steps.v.outputs.publish }}
+      existing: ${{ steps.v.outputs.existing }}
+      build_ref: ${{ steps.v.outputs.build_ref }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,14 +36,24 @@ jobs:
           if [ -z "$version" ]; then echo "no version found" >&2; exit 1; fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
-            echo "publish=false" >> "$GITHUB_OUTPUT"
-            echo "v$version already released, nothing to do"
+            echo "existing=true" >> "$GITHUB_OUTPUT"
+            echo "build_ref=v$version" >> "$GITHUB_OUTPUT"
+            if [ "${{ github.event_name }}" = workflow_dispatch ] ||
+               git diff --name-only "${{ github.event.before }}" "${{ github.sha }}" -- .github/workflows/release.yml | grep -q .; then
+              echo "publish=true" >> "$GITHUB_OUTPUT"
+              echo "Rebuilding packages for existing v$version"
+            else
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              echo "v$version already released, nothing to do"
+            fi
           else
+            echo "existing=false" >> "$GITHUB_OUTPUT"
+            echo "build_ref=${{ github.sha }}" >> "$GITHUB_OUTPUT"
             echo "publish=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Write changelog
-        if: steps.v.outputs.publish == 'true'
+        if: steps.v.outputs.publish == 'true' && steps.v.outputs.existing != 'true'
         run: |
           prev=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
           {
@@ -65,11 +77,14 @@ jobs:
             echo "link \`lib/luna_bundled\` (luna and Luau in one static library). No Luau"
             echo "checkout or CMake package is needed. \`lib/luna\` alone plus the CMake"
             echo "package is also there for builds that bring their own Luau."
+            echo
+            echo "Available builds: Windows x64 (MSVC), Linux x64 (GCC or Clang),"
+            echo "macOS x64 (Intel), and macOS arm64 (Apple Silicon)."
           } > notes.md
           cat notes.md
 
       - uses: actions/upload-artifact@v4
-        if: steps.v.outputs.publish == 'true'
+        if: steps.v.outputs.publish == 'true' && steps.v.outputs.existing != 'true'
         with:
           name: notes
           path: notes.md
@@ -84,12 +99,38 @@ jobs:
           - name: windows-x64
             os: windows-latest
             archive: zip
+            library: luna.lib
+            bundled: luna_bundled.lib
+            cmake_args: ""
           - name: linux-x64
             os: ubuntu-latest
             archive: tar.gz
+            library: libluna.a
+            bundled: libluna_bundled.a
+            cmake_args: ""
+          - name: linux-clang-x64
+            os: ubuntu-latest
+            archive: tar.gz
+            library: libluna.a
+            bundled: libluna_bundled.a
+            cmake_args: -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          - name: macos-x64
+            os: macos-15-intel
+            archive: tar.gz
+            library: libluna.a
+            bundled: libluna_bundled.a
+            cmake_args: -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          - name: macos-arm64
+            os: macos-15
+            archive: tar.gz
+            library: libluna.a
+            bundled: libluna_bundled.a
+            cmake_args: -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.build_ref }}
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
 
@@ -97,7 +138,8 @@ jobs:
         shell: bash
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DLUNA_BUILD_APP=OFF \
-            -DLUNA_BUILD_BENCH=OFF -DLUNA_BUILD_DEMO=OFF
+            -DLUNA_BUILD_BENCH=OFF -DLUNA_BUILD_DEMO=OFF \
+            -DLUNA_BUNDLE_LUAU=ON -DLUNA_INSTALL=ON ${{ matrix.cmake_args }}
           cmake --build build
           ctest --test-dir build -C Release --output-on-failure
 
@@ -105,7 +147,13 @@ jobs:
         shell: bash
         run: |
           name="luna-${{ needs.prepare.outputs.version }}-${{ matrix.name }}"
-          cmake --install build --prefix "$name"
+          cmake --install build --prefix "$name" --config Release
+          test -f "$name/lib/${{ matrix.library }}"
+          test -f "$name/lib/${{ matrix.bundled }}"
+          test -f "$name/include/luna/luna.hpp"
+          test -f "$name/include/lua.h"
+          test -f "$name/include/lualib.h"
+          test -f "$name/include/luaconf.h"
           cp LICENSE README.md "$name/"
           if [ "${{ matrix.archive }}" = zip ]; then
             7z a -tzip "$name.zip" "$name" >/dev/null
@@ -130,12 +178,23 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Create release
+      - name: Create or update release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v${{ needs.prepare.outputs.version }}" dist/luna-* \
-            --repo "${{ github.repository }}" \
-            --target "${{ github.sha }}" \
-            --title "luna v${{ needs.prepare.outputs.version }}" \
-            --notes-file dist/notes.md
+          tag="v${{ needs.prepare.outputs.version }}"
+          if gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/luna-* --clobber \
+              --repo "${{ github.repository }}"
+          elif [ -f dist/notes.md ]; then
+            gh release create "$tag" dist/luna-* \
+              --repo "${{ github.repository }}" \
+              --target "${{ github.sha }}" \
+              --title "luna $tag" \
+              --notes-file dist/notes.md
+          else
+            gh release create "$tag" dist/luna-* \
+              --repo "${{ github.repository }}" \
+              --title "luna $tag" \
+              --generate-notes
+          fi
