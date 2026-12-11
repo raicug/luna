@@ -30,7 +30,7 @@ struct ModuleResolver {
 
 Both are required. An exception either throws becomes the script's error.
 
-The key is what the module is called everywhere: the `require` cache, `LoadedModules()`, `ReloadModule`, `UnloadModule`, `ModuleWatcher::Changed()`, error messages, and the module's chunk name, so tracebacks, the debugger and the profiler show `ui/button`.
+The key is what the module is called everywhere: the `require` cache, `LoadedModules()`, `ReloadModule`, `UnloadModule`, `ModuleWatcher::Changed()`, error messages, and the module's chunk name, so tracebacks, the debugger and the profiler show `ui/button`. Relative imports use the complete chunk source name, even when Luau abbreviates it for debugging.
 
 ## Resolvers luna provides
 

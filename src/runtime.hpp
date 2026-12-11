@@ -189,6 +189,8 @@ struct Runtime {
   bool Resetting = false;
   bool Committing = false;
   int HostCalls = 0;
+  // Counts every task resume made during a synchronous call.
+  std::size_t *SynchronousResumes = nullptr;
   // The thread Delegate::Invoke runs on when no other invoke is using it.
   lua_State *SpareThread = nullptr;
   bool SpareBusy = false;

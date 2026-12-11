@@ -54,7 +54,11 @@ It is off by default (0). On, it costs one counter decrement per safepoint.
 
 `StateOptions::MaxPendingTasks` limits live scheduler tasks, including tasks that are waiting or running. At the limit, a new task is refused. `StateOptions::MaxResumesPerTick` limits how many due tasks a call to `Tick` resumes directly; the next tick continues from where it left off. Both default to zero (unlimited).
 
-`StateOptions::MaxSynchronousResumes` limits how many times one synchronous `Execute`, `Chunk::Call` or `ReloadModule` resumes its own task, preventing an endless `wait(0)` loop from occupying the host thread forever. `Await` also returns pending rather than looping indefinitely. The default is 10,000; zero disables this limit. Combine these options with task instruction and memory budgets if scripts are untrusted.
+`StateOptions::MaxSynchronousResumes` limits the total task resumes performed during one synchronous `Execute`, `Chunk::Call` or `ReloadModule`, including other due and immediately spawned tasks. This prevents an endless `wait(0)` loop or a chain of other tasks from occupying the host thread forever. `Await` returns pending if it reaches this limit. The default is 10,000; zero disables it. Combine these options with task instruction and memory budgets if scripts are untrusted.
+
+## Host-side value conversion limits
+
+`StateOptions::MaxConversionBytes` and `MaxConversionValues` bound the approximate bytes and number of value nodes converted between Luau and host-owned `OwnedValue` data, independently of Luau's allocator. They default to 64 MiB and 65,536 values per conversion. Set either to zero to disable its limit. Shared subtables are converted once, while cycles and tables deeper than 32 levels are represented as empty at the cycle or depth boundary. A conversion that exceeds a limit fails with a diagnostic.
 
 ## The memory limit
 

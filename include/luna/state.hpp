@@ -138,6 +138,10 @@ struct StateOptions {
   // Limits one synchronous Execute, Chunk::Call or ReloadModule.
   // Zero disables the limit.
   std::size_t MaxSynchronousResumes = 10000;
+  // Host-side OwnedValue conversions, independent of the VM memory limit.
+  // Zero disables either limit.
+  std::size_t MaxConversionBytes = 64u << 20;
+  std::size_t MaxConversionValues = 65536;
 };
 
 // Returns the source of the module a script asked for with require(Name), or

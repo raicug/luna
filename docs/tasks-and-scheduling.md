@@ -44,7 +44,7 @@ if (!result)
 
 ### Execute and the clock
 
-When a script run by `Execute` waits, `Execute` moves the shared clock to the wake time and carries on. Every other task that comes due on the way runs too, so a single `wait(3600)` moves every task's time on by an hour. Infinite or overflowing delays are refused. A synchronous call with an endless series of yields fails at `MaxSynchronousResumes` (10,000 by default). When the host should control time, use `Spawn` and `Tick`.
+When a script run by `Execute` waits, `Execute` moves the shared clock to the wake time and carries on. Every other task that comes due on the way runs too, so a single `wait(3600)` moves every task's time on by an hour. Infinite or overflowing delays are refused. A synchronous call with an endless series of yields fails at `MaxSynchronousResumes` (10,000 by default), including work in other tasks it resumes. Cancelling the synchronous task returns a cancellation error instead of waiting for that limit. When the host should control time, use `Spawn` and `Tick`.
 
 If the script parks on an event instead, `Execute` returns at once with `IsSuccess()` and `IsPending()` both true: the script has not finished, and a later `Tick` will finish it. A finished script is never pending.
 

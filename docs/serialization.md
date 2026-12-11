@@ -101,7 +101,7 @@ The encoder sees the instance as an `InstanceRef`. `Object` is set for an instan
 
 Reading JSON, an object becomes a table with string keys and an array becomes a sequence, with a `null` in it as a hole. A `null` field is left out. Strings are UTF-8, and `\u` escapes, surrogate pairs included, are decoded. JSON nested more than 256 deep is refused.
 
-A script's `tojson` refuses a table that contains itself, a function or instance anywhere in the value, and different keys that would become the same string in JSON (such as `[1]` and `["1"]`). Keys with embedded NUL bytes are escaped rather than truncated. Pass `SerializeOptions` to `FromJson` to enforce JSON byte and element limits, or to `RegisterSerialization` to enforce them in scripts.
+A script's `tojson` refuses a table that contains itself, a function or instance anywhere in the value, and different keys that would become the same string in JSON (such as `[1]` and `["1"]`). Keys with embedded NUL bytes are escaped rather than truncated. JSON numbers are read and written independently of the process numeric locale. Pass `SerializeOptions` to `FromJson` to enforce JSON byte and element limits, or to `RegisterSerialization` to enforce them in scripts. Malformed binary keys, including NaN, return errors rather than escaping as host exceptions.
 
 ## What it costs
 

@@ -121,7 +121,7 @@ Tables are copy-on-write. Copying an `OwnedValue` is cheap, and adding to a copy
 | an instance the script owns, or a borrowed one | a description: class name, text and address. It cannot go back into a script. |
 | a function, a thread | its category only |
 
-Tables nest at most 32 deep when read this way. A deeper table, or one that contains itself, reads as empty past that depth. To save a script's values exactly, use [serialization](serialization.md).
+Tables nest at most 32 deep when read this way. A deeper table, or one that contains itself, reads as empty past that depth. Multiple references to the same completed subtable share one host-owned table rather than duplicating its contents. `StateOptions` provides byte and element limits on conversions, separate from the VM's memory limit. To save a script's values exactly, use [serialization](serialization.md).
 
 Passing an instance of a class that was never registered into a script fails the call with `an instance of a class that is not registered cannot be passed to Lua`.
 

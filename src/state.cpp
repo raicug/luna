@@ -589,6 +589,11 @@ bool PumpOnce(detail::Runtime &R, std::size_t Index, ErrorDiagnostic &Failure,
 
   // The task list can grow while the script runs, so nothing here may hold a
   // reference into it across the resume.
+  if (R.SynchronousResumes && R.Settings.MaxSynchronousResumes != 0) {
+    if (*R.SynchronousResumes >= R.Settings.MaxSynchronousResumes)
+      return true;
+    ++*R.SynchronousResumes;
+  }
   lua_State *Co = R.Tasks[Index].Co;
   const int Status = ResumeTask(R, Index, Arguments);
   if (Status == LUA_YIELD)
@@ -692,6 +697,11 @@ void PumpDue(detail::Runtime &R, std::size_t Limit, std::size_t Skip,
   }
   for (std::size_t Offset = 0; Offset < Limit && Offset < R.Tasks.size();
        ++Offset) {
+    if (R.SynchronousResumes && R.Settings.MaxSynchronousResumes != 0 &&
+        *R.SynchronousResumes >= R.Settings.MaxSynchronousResumes) {
+      detail::NoteDue(R, R.Clock);
+      break;
+    }
     std::size_t Index = Start + Offset;
     if (Index >= Limit)
       Index -= Limit;
@@ -731,6 +741,18 @@ struct PumpScope {
   PumpScope &operator=(const PumpScope &) = delete;
 };
 
+struct SynchronousScope {
+  detail::Runtime &R;
+  std::size_t Count = 0;
+  std::size_t *Previous;
+  explicit SynchronousScope(detail::Runtime &InR)
+      : R(InR), Previous(R.SynchronousResumes) {
+    if (!Previous)
+      R.SynchronousResumes = &Count;
+  }
+  ~SynchronousScope() { R.SynchronousResumes = Previous; }
+};
+
 // Drops finished entries once they outnumber the live ones. Without it a host
 // that only calls Execute grows the list forever, and each call walks all of
 // it.
@@ -750,11 +772,14 @@ void DrainInbox(detail::Runtime &R);
 // that comes due on the way runs too, and a wait moves the clock forward. A
 // task parked on a wake makes the result pending.
 ExecutionResult DriveToEnd(detail::Runtime &R, std::size_t Index) {
+  SynchronousScope Work(R);
   ErrorDiagnostic Failure;
-  std::size_t Resumes = 0;
   for (;;) {
+    if (R.Tasks[Index].Dead)
+      return ExecutionResult(ErrorDiagnostic(
+          ErrorCategory::Runtime, "the synchronous task was cancelled"));
     if (R.Settings.MaxSynchronousResumes != 0 &&
-        Resumes++ >= R.Settings.MaxSynchronousResumes) {
+        *R.SynchronousResumes >= R.Settings.MaxSynchronousResumes) {
       ErrorDiagnostic Exhausted(ErrorCategory::Runtime,
                                 "the synchronous resume limit was reached");
       std::shared_ptr<detail::TaskRecord> Record =
@@ -1242,8 +1267,13 @@ int ResolveModule(lua_State *L) {
   lua_Debug Caller;
   std::string From;
   if (lua_getinfo(L, 2, "s", &Caller) && Caller.what &&
-      Caller.what[0] != 'C')
-    From = Caller.short_src;
+      Caller.what[0] != 'C') {
+    if (Caller.source && (Caller.source[0] == '=' ||
+                          Caller.source[0] == '@'))
+      From = Caller.source + 1;
+    else if (Caller.source)
+      From = Caller.source;
+  }
   std::string Asked = From;
   Asked += '\0';
   Asked.append(Name.data(), Name.size());
@@ -1762,7 +1792,8 @@ void State::Wake(const void *Key, std::function<int(void *)> Values) {
   const auto Counted = R.WaitCounts.find(Key);
   if (Counted == R.WaitCounts.end())
     return;
-  const std::vector<std::uint64_t> Ids = Counted->second;
+  std::vector<std::uint64_t> Ids = std::move(Counted->second);
+  R.WaitCounts.erase(Counted);
   for (const std::uint64_t Id : Ids) {
     const auto Found =
         std::lower_bound(R.Tasks.begin(), R.Tasks.end(), Id,
@@ -1772,7 +1803,7 @@ void State::Wake(const void *Key, std::function<int(void *)> Values) {
     if (Found == R.Tasks.end() || Found->Id != Id || Found->Dead ||
         Found->WaitKey != Key)
       continue;
-    detail::SetWaitKey(R, *Found, nullptr);
+    Found->WaitKey = nullptr;
     Found->Due = R.Clock;
     detail::NoteDue(R, Found->Due);
     Found->Resume = Values;
@@ -2105,14 +2136,14 @@ ExecutionResult State::Await(const TaskHandle &Task,
         ErrorCategory::Runtime, "the state is resetting or registering"));
 
   const auto Deadline = std::chrono::steady_clock::now() + Timeout;
-  std::size_t Resumes = 0;
   CompactTasks(R);
   PumpScope Scope(R);
+  SynchronousScope Work(R);
   for (;;) {
     if (Task.IsDone())
       return detail::ResultOf(*Task.Record);
     if ((R.Settings.MaxSynchronousResumes != 0 &&
-         Resumes++ >= R.Settings.MaxSynchronousResumes) ||
+         *R.SynchronousResumes >= R.Settings.MaxSynchronousResumes) ||
         (Timeout.count() > 0 && std::chrono::steady_clock::now() >= Deadline))
       return ExecutionResult::Pending();
     if (R.Stop.load(std::memory_order_acquire))

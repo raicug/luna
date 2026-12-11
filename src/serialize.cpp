@@ -6,6 +6,7 @@
 #include <lualib.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -103,9 +104,12 @@ struct Cursor {
 };
 
 std::string KeyText(double Key) {
-  char Buffer[40];
-  std::snprintf(Buffer, sizeof(Buffer), "%.17g", Key);
-  return Buffer;
+  char Buffer[64];
+  const auto Printed =
+      std::to_chars(Buffer, Buffer + sizeof(Buffer), Key,
+                    std::chars_format::general, 17);
+  return Printed.ec == std::errc{} ? std::string(Buffer, Printed.ptr)
+                                   : std::string();
 }
 
 // OwnedValue to bytes ----------------------------------------------------------
@@ -239,9 +243,13 @@ bool DecodeOwned(Cursor &In, OwnedValue &Out, const SerializeOptions &Options,
       if (Key.Kind() == ValueCategory::String)
         Out.SetField(Key.AsString(), std::move(Field));
       else if (Key.Kind() == ValueCategory::Number ||
-               Key.Kind() == ValueCategory::Boolean)
+               Key.Kind() == ValueCategory::Boolean) {
+        if (Key.IsNumber() && std::isnan(Key.AsNumber())) {
+          Error = "a table key cannot be NaN";
+          return false;
+        }
         Out.SetKey(std::move(Key), std::move(Field));
-      else {
+      } else {
         Error = "a table key is not a string, number or boolean";
         return false;
       }
@@ -425,8 +433,14 @@ bool DecodeLua(lua_State *L, Cursor &In, const SerializeOptions &Options,
     for (std::uint64_t Index = 0; Index < Pairs; ++Index) {
       if (!DecodeLua(L, In, Options, Depth + 1, Error))
         return false;
-      if (lua_isnil(L, -1)) {
-        Error = "a table key is nil";
+      const int KeyType = lua_type(L, -1);
+      if (KeyType != LUA_TSTRING && KeyType != LUA_TNUMBER &&
+          KeyType != LUA_TBOOLEAN) {
+        Error = "a table key is not a string, number or boolean";
+        return false;
+      }
+      if (KeyType == LUA_TNUMBER && std::isnan(lua_tonumber(L, -1))) {
+        Error = "a table key cannot be NaN";
         return false;
       }
       if (!DecodeLua(L, In, Options, Depth + 1, Error))
@@ -569,12 +583,18 @@ bool WriteJson(const OwnedValue &Value, std::string &Out, bool Pretty,
       Error = "JSON has no form for an infinite or NaN number";
       return false;
     }
-    char Buffer[40];
-    if (Number == std::floor(Number) && std::fabs(Number) < 1e15)
-      std::snprintf(Buffer, sizeof(Buffer), "%.0f", Number);
-    else
-      std::snprintf(Buffer, sizeof(Buffer), "%.17g", Number);
-    Out += Buffer;
+    char Buffer[64];
+    const bool Whole =
+        Number == std::floor(Number) && std::fabs(Number) < 1e15;
+    const auto Printed = std::to_chars(
+        Buffer, Buffer + sizeof(Buffer), Number,
+        Whole ? std::chars_format::fixed : std::chars_format::general,
+        Whole ? 0 : 17);
+    if (Printed.ec != std::errc{}) {
+      Error = "JSON number cannot be formatted";
+      return false;
+    }
+    Out.append(Buffer, Printed.ptr);
     return true;
   }
   case ValueCategory::String:
@@ -903,10 +923,13 @@ struct JsonParser {
       while (At < Text.size() && Text[At] >= '0' && Text[At] <= '9')
         ++At;
     }
-    const std::string Number(Text.substr(Start, At - Start));
-    char *End = nullptr;
-    const double Parsed = std::strtod(Number.c_str(), &End);
-    if (!End || *End != '\0' || !std::isfinite(Parsed))
+    const char *First = Text.data() + Start;
+    const char *Last = Text.data() + At;
+    double Parsed = 0.0;
+    const auto Read = std::from_chars(First, Last, Parsed,
+                                    std::chars_format::general);
+    if (Read.ec != std::errc{} || Read.ptr != Last ||
+        !std::isfinite(Parsed))
       return Fail("a number is malformed or out of range");
     Out = OwnedValue::Number(Parsed);
     return true;
@@ -1036,9 +1059,13 @@ Outcome<OwnedValue> Deserialize(std::string_view Bytes,
   detail::Cursor In = detail::CursorOver(Bytes);
   std::string Error;
   OwnedValue Value;
-  if (detail::ReadHeader(In, Error) &&
-      detail::DecodeOwned(In, Value, Options, 0, Error) && In.At != In.End)
-    Error = "the data has bytes after its value";
+  try {
+    if (detail::ReadHeader(In, Error) &&
+        detail::DecodeOwned(In, Value, Options, 0, Error) && In.At != In.End)
+      Error = "the data has bytes after its value";
+  } catch (const std::exception &Thrown) {
+    Error = Thrown.what();
+  }
   if (!Error.empty())
     return Outcome<OwnedValue>(
         ErrorDiagnostic(ErrorCategory::Runtime, std::move(Error)));

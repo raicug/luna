@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <clocale>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -4720,6 +4721,160 @@ void TestAuditDataFixes() {
   }
 }
 
+void TestFurtherHardening() {
+  {
+    std::string Bad("LS", 2);
+    for (unsigned char Byte : {1, 5, 0, 1, 3})
+      Bad += static_cast<char>(Byte);
+    Bad.append(6, '\0');
+    Bad += static_cast<char>(0xF8);
+    Bad += static_cast<char>(0x7F);
+    Bad += '\0';
+
+    bool Returned = false;
+    try {
+      Returned = !luna::Deserialize(Bad).IsSuccess();
+    } catch (...) {
+    }
+    Check(Returned, "a binary NaN table key returns an error without throwing");
+
+    luna::State S;
+    (void)luna::RegisterSerialization(S.Bindings());
+    Check(S.Set("bad", Bad).IsSuccess() &&
+              S.Execute("assert(not pcall(serialize.decode, bad))").IsSuccess(),
+          "a binary NaN table key is rejected in Luau as well");
+  }
+
+  {
+    const char *Original = std::setlocale(LC_NUMERIC, nullptr);
+    const std::string Before = Original ? Original : "C";
+    const char *German = std::setlocale(LC_NUMERIC, "German_Germany.1252");
+    if (!German)
+      German = std::setlocale(LC_NUMERIC, "de-DE");
+    const luna::Outcome<std::string> Written =
+        luna::ToJson(luna::OwnedValue::Number(1.5));
+    const luna::Outcome<luna::OwnedValue> Read = luna::FromJson("1.5");
+    const std::optional<std::string> Text =
+        luna::OwnedValue::Number(1.5).ToText();
+    std::setlocale(LC_NUMERIC, Before.c_str());
+    Check(Written.IsSuccess() && Written.Value() == "1.5" &&
+              Read.IsSuccess() && Read.Value().AsNumber() == 1.5 &&
+              Text && *Text == "1.5",
+          "JSON and number text ignore the current numeric locale");
+  }
+
+  {
+    const std::string Folder(300, 'a');
+    std::map<std::string, std::string> Sources;
+    Sources[Folder + "/entry"] = "return require('./util')";
+    Sources[Folder + "/util"] = "return 42";
+    luna::State S;
+    Check(S.SetModuleResolver(luna::MapResolver(std::move(Sources)))
+              .IsSuccess() &&
+              S.Execute("assert(require('" + Folder +
+                        "/entry') == 42)").IsSuccess(),
+          "relative module imports use the complete chunk source name");
+  }
+
+  {
+    luna::StateOptions Options;
+    Options.MaxSynchronousResumes = 10;
+    luna::State S(Options);
+    (void)luna::RegisterTaskLibrary(S.Bindings());
+    S.Bindings().Register("cancel", [&S](double Id) {
+      return S.Cancel(static_cast<std::uint64_t>(Id));
+    });
+    luna::TaskHandle Canceller =
+        S.SpawnTask("wait(1) cancelled = cancel(target_id)");
+    (void)S.Set("target_id", static_cast<double>(Canceller.Id() + 1));
+    const luna::ExecutionResult Result =
+        S.Execute("wait(2) finished = true");
+    Check(!Result.IsSuccess() &&
+              Result.Message().find("cancelled") != std::string::npos &&
+              S.Get<bool>("cancelled").ValueOr(false) &&
+              !S.Get<bool>("finished").ValueOr(false),
+          "a cancelled synchronous task reports cancellation, not exhaustion");
+  }
+
+  {
+    luna::StateOptions Options;
+    Options.MaxSynchronousResumes = 1;
+    luna::State S(Options);
+    (void)luna::RegisterTaskLibrary(S.Bindings());
+    (void)S.SpawnTask("count = 0 "
+                      "local function job() count += 1 "
+                      "if count < 100 then task.defer(job) end end "
+                      "task.defer(job)");
+    const luna::ExecutionResult Result = S.Execute("return 1");
+    Check(!Result.IsSuccess() &&
+              Result.Message().find("resume limit") != std::string::npos &&
+              S.Get<double>("count").ValueOr(100) <= 1.0,
+          "synchronous limits count other scheduled tasks too");
+  }
+
+  {
+    luna::State S;
+    Check(S.Execute("function shared() "
+                    "local t = {} "
+                    "for i = 1, 12 do t = {a = t, b = t} end "
+                    "return t end").IsSuccess(),
+          "shared table conversion fixture runs");
+    const luna::Outcome<luna::OwnedValue> Copied =
+        S.Call<luna::OwnedValue>("shared");
+    const luna::OwnedTable *Table =
+        Copied ? Copied.Value().AsTable() : nullptr;
+    Check(Table && Table->Fields.size() == 2 &&
+              Table->Fields[0].Value.AsTable() ==
+                  Table->Fields[1].Value.AsTable(),
+          "shared subtables are copied once instead of exponentially");
+  }
+
+  {
+    luna::StateOptions Options;
+    Options.MaxConversionValues = 12;
+    luna::State S(Options);
+    Check(S.Execute("function many() local t = {} "
+                    "for i = 1, 20 do t[i] = i end return t end")
+              .IsSuccess() &&
+              !S.Call<luna::OwnedValue>("many").IsSuccess(),
+          "host-side value conversion respects its element limit");
+
+    luna::StateOptions Bytes;
+    Bytes.MaxConversionBytes = 256;
+    luna::State Small(Bytes);
+    Check(!Small.Set("tooBig",
+                     luna::OwnedValue::Text(std::string(1024, 'x')))
+                  .IsSuccess() &&
+              Small.Execute("assert(2 + 2 == 4)").IsSuccess(),
+          "host conversion rejects large strings without damaging the state");
+  }
+
+  {
+    luna::OwnedValue Input = luna::OwnedValue::Table();
+    Input.SetField("number", 1.5).SetField("nested",
+        luna::OwnedValue::Table().SetField("key", "value"));
+    const luna::Outcome<std::string> Packed = luna::Serialize(Input);
+    std::uint32_t Seed = 0x1A2B3C4D;
+    bool Returned = Packed.IsSuccess();
+    for (int Attempt = 0; Attempt < 256 && Returned; ++Attempt) {
+      std::string Bytes = Packed.Value();
+      const int Changes = 1 + (Attempt % 3);
+      for (int Index = 0; Index < Changes; ++Index) {
+        Seed = Seed * 1664525u + 1013904223u;
+        const std::size_t Offset = Seed % Bytes.size();
+        Seed = Seed * 1664525u + 1013904223u;
+        Bytes[Offset] = static_cast<char>(Seed & 0xFF);
+      }
+      try {
+        (void)luna::Deserialize(Bytes);
+      } catch (...) {
+        Returned = false;
+      }
+    }
+    Check(Returned, "mutated binary inputs return outcomes without exceptions");
+  }
+}
+
 void TestStatePool() {
   // A limit can be enough to allocate a VM but not to open its libraries.
   for (std::size_t Bytes = 1024; Bytes <= 64 * 1024; Bytes += 1024) {
@@ -4938,6 +5093,7 @@ int main() {
   TestSignalAndOwnershipCorrections();
   TestAuditRuntimeFixes();
   TestAuditDataFixes();
+  TestFurtherHardening();
   TestStatePool();
   std::printf("\n%d checks, %d failure%s\n", Cases, Failures,
               Failures == 1 ? "" : "s");

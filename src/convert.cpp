@@ -6,10 +6,15 @@
 #include <lua.h>
 #include <lualib.h>
 
+#include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace luna {
@@ -18,7 +23,38 @@ namespace {
 // Tables nest, and a cycle is bounded by this rather than followed.
 constexpr int kMaxDepth = 32;
 
-OwnedValue ReadOwned(lua_State *L, int Index, int Depth) {
+struct ReadContext {
+  std::unordered_map<const void *, OwnedValue> Ready;
+  std::unordered_set<const void *> Visiting;
+  std::size_t Bytes = 0;
+  std::size_t Values = 0;
+  std::size_t MaxBytes = 64u << 20;
+  std::size_t MaxValues = 65536;
+
+  explicit ReadContext(lua_State *L) {
+    if (const Runtime *R = RuntimeFromLua(L)) {
+      MaxBytes = R->Settings.MaxConversionBytes;
+      MaxValues = R->Settings.MaxConversionValues;
+    }
+  }
+
+  void ChargeBytes(std::size_t Size) {
+    if (MaxBytes != 0 && (Size > MaxBytes || Bytes > MaxBytes - Size))
+      throw MarshalError("the value exceeds the host conversion byte limit");
+    Bytes += Size;
+  }
+
+  void ChargeValue() {
+    if (MaxValues != 0 && Values >= MaxValues)
+      throw MarshalError("the value exceeds the host conversion element limit");
+    ++Values;
+    ChargeBytes(sizeof(OwnedValue));
+  }
+};
+
+OwnedValue ReadOwnedInner(lua_State *L, int Index, int Depth,
+                          ReadContext &Context) {
+  Context.ChargeValue();
   switch (lua_type(L, Index)) {
   case LUA_TNIL:
     return OwnedValue();
@@ -32,6 +68,7 @@ OwnedValue ReadOwned(lua_State *L, int Index, int Depth) {
   case LUA_TSTRING: {
     std::size_t Length = 0;
     const char *Text = lua_tolstring(L, Index, &Length);
+    Context.ChargeBytes(Length);
     return OwnedValue::Text(std::string_view(Text, Length));
   }
 
@@ -60,6 +97,7 @@ OwnedValue ReadOwned(lua_State *L, int Index, int Depth) {
         static_cast<ObjectTag>(Instance->Tag) == ObjectTag::Shared &&
         Instance->Shared)
       Described.Object = Instance->Shared;
+    Context.ChargeBytes(Described.ClassName.size() + Described.Text.size());
     return OwnedValue::FromUserdata(std::move(Described));
   }
 
@@ -70,25 +108,36 @@ OwnedValue ReadOwned(lua_State *L, int Index, int Depth) {
     return OwnedValue::FromOpaque(ValueCategory::Thread);
 
   case LUA_TTABLE: {
-    OwnedValue Result = OwnedValue::Table();
     if (Depth >= kMaxDepth)
-      return Result;
+      return OwnedValue::Table();
+    if (!lua_checkstack(L, 3))
+      throw MarshalError("the Lua stack is full during value conversion");
 
     const int Absolute = Index < 0 && Index > LUA_REGISTRYINDEX
                              ? lua_gettop(L) + Index + 1
                              : Index;
+    const void *Identity = lua_topointer(L, Absolute);
+    if (const auto Found = Context.Ready.find(Identity);
+        Found != Context.Ready.end())
+      return Found->second;
+    if (!Context.Visiting.insert(Identity).second)
+      return OwnedValue::Table();
 
+    Context.ChargeBytes(sizeof(OwnedTable));
+    OwnedValue Result = OwnedValue::Table();
     // The sequence keeps its positions, holes included.
     const int Length = static_cast<int>(lua_objlen(L, Absolute));
+    if (Context.MaxValues != 0 &&
+        static_cast<std::size_t>(Length) >
+            Context.MaxValues - std::min(Context.Values, Context.MaxValues))
+      throw MarshalError("the value exceeds the host conversion element limit");
     for (int Position = 1; Position <= Length; ++Position) {
       lua_rawgeti(L, Absolute, Position);
-      Result.Append(ReadOwned(L, lua_gettop(L), Depth + 1));
+      Result.Append(ReadOwnedInner(L, lua_gettop(L), Depth + 1, Context));
       lua_pop(L, 1);
     }
 
-    // Everything else is a named field. A number outside the sequence keeps its
-    // value as text, rather than being appended in whatever order lua_next
-    // gives.
+    // Everything else keeps its original string, numeric or boolean key.
     lua_pushnil(L);
     while (lua_next(L, Absolute) != 0) {
       const int ValueIndex = lua_gettop(L);
@@ -96,30 +145,38 @@ OwnedValue ReadOwned(lua_State *L, int Index, int Depth) {
       if (lua_type(L, KeyIndex) == LUA_TSTRING) {
         std::size_t KeyLength = 0;
         const char *Text = lua_tolstring(L, KeyIndex, &KeyLength);
+        Context.ChargeBytes(KeyLength + sizeof(OwnedTable::Entry));
         Result.SetField(std::string_view(Text, KeyLength),
-                        ReadOwned(L, ValueIndex, Depth + 1));
+                        ReadOwnedInner(L, ValueIndex, Depth + 1, Context));
       } else if (lua_type(L, KeyIndex) == LUA_TNUMBER) {
         const double Key = lua_tonumber(L, KeyIndex);
         const bool InSequence =
             Key >= 1.0 && Key <= Length && std::floor(Key) == Key;
         if (!InSequence)
           Result.SetKey(OwnedValue::Number(Key),
-                        ReadOwned(L, ValueIndex, Depth + 1));
+                        ReadOwnedInner(L, ValueIndex, Depth + 1, Context));
       } else if (lua_type(L, KeyIndex) == LUA_TBOOLEAN) {
         Result.SetKey(OwnedValue::Boolean(lua_toboolean(L, KeyIndex) != 0),
-                      ReadOwned(L, ValueIndex, Depth + 1));
+                      ReadOwnedInner(L, ValueIndex, Depth + 1, Context));
       } else {
         throw MarshalError("a table key is not a string, number or boolean");
       }
 
       lua_pop(L, 1);
     }
+    Context.Visiting.erase(Identity);
+    Context.Ready.emplace(Identity, Result);
     return Result;
   }
 
   default:
     return OwnedValue();
   }
+}
+
+OwnedValue ReadOwned(lua_State *L, int Index, int Depth) {
+  ReadContext Context(L);
+  return ReadOwnedInner(L, Index, Depth, Context);
 }
 } // namespace
 } // namespace detail
@@ -196,7 +253,10 @@ OwnedValue &OwnedValue::Append(OwnedValue Item) {
 }
 
 namespace detail {
-int PushOwnedValue(lua_State *L, const OwnedValue &Value) {
+namespace {
+int PushOwnedInner(lua_State *L, const OwnedValue &Value, int Depth,
+                   ReadContext &Context) {
+  Context.ChargeValue();
   if (const auto *Instance = Value.AsInstance()) {
     // A userdata the host does not share has no way back into Lua.
     if (!Instance->Object || !Instance->TypeToken) {
@@ -211,25 +271,34 @@ int PushOwnedValue(lua_State *L, const OwnedValue &Value) {
   }
 
   if (const OwnedTable *Table = Value.AsTable()) {
-    const auto FieldCount = static_cast<int>(Table->Fields.size());
-    const auto ItemCount = static_cast<int>(Table->Items.size());
+    if (Depth >= 64)
+      throw MarshalError("tables nest too deeply for value conversion");
+    if (!lua_checkstack(L, 4))
+      throw MarshalError("the Lua stack is full during value conversion");
+    if (Table->Fields.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+        Table->Items.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+      throw MarshalError("the converted table is too large");
+    Context.ChargeBytes(sizeof(OwnedTable));
+    const int FieldCount = static_cast<int>(Table->Fields.size());
+    const int ItemCount = static_cast<int>(Table->Items.size());
     lua_createtable(L, ItemCount, FieldCount);
     // The table is new and has no metatable, so a raw write is the same as
     // lua_setfield without the strlen and the metamethod lookup.
     for (const OwnedTable::KeyedEntry &Field : Table->Keys) {
-      PushOwnedValue(L, Field.Key);
-      PushOwnedValue(L, Field.Value);
+      PushOwnedInner(L, Field.Key, Depth + 1, Context);
+      PushOwnedInner(L, Field.Value, Depth + 1, Context);
       lua_rawset(L, -3);
     }
     for (const OwnedTable::Entry &Field : Table->Fields) {
+      Context.ChargeBytes(Field.Key.size() + sizeof(OwnedTable::Entry));
       lua_pushlstring(L, Field.Key.data(), Field.Key.size());
-      PushOwnedValue(L, Field.Value);
+      PushOwnedInner(L, Field.Value, Depth + 1, Context);
       lua_rawset(L, -3);
     }
 
     int Position = 1;
     for (const OwnedValue &Item : Table->Items) {
-      PushOwnedValue(L, Item);
+      PushOwnedInner(L, Item, Depth + 1, Context);
       lua_rawseti(L, -2, Position++);
     }
     return 1;
@@ -249,6 +318,7 @@ int PushOwnedValue(lua_State *L, const OwnedValue &Value) {
   }
   if (Value.IsString()) {
     const std::string_view Text = Value.AsString();
+    Context.ChargeBytes(Text.size());
     lua_pushlstring(L, Text.data(), Text.size());
     return 1;
   }
@@ -256,11 +326,18 @@ int PushOwnedValue(lua_State *L, const OwnedValue &Value) {
   lua_pushnil(L);
   return 1;
 }
+} // namespace
+
+int PushOwnedValue(lua_State *L, const OwnedValue &Value) {
+  ReadContext Context(L);
+  return PushOwnedInner(L, Value, 0, Context);
+}
 
 int PushValuePack(lua_State *L, const ValuePack &Pack) {
+  ReadContext Context(L);
   int Pushed = 0;
   for (const OwnedValue &Value : Pack.Values())
-    Pushed += PushOwnedValue(L, Value);
+    Pushed += PushOwnedInner(L, Value, 0, Context);
   return Pushed;
 }
 } // namespace detail
@@ -270,7 +347,13 @@ OwnedValue ArgumentPack::At(std::size_t Index) const {
     return OwnedValue();
 
   auto *L = static_cast<lua_State *>(VM_);
-  return detail::ReadOwned(L, First_ + static_cast<int>(Index), 0);
+  const int Top = lua_gettop(L);
+  try {
+    return detail::ReadOwned(L, First_ + static_cast<int>(Index), 0);
+  } catch (...) {
+    lua_settop(L, Top);
+    throw;
+  }
 }
 
 Value ArgumentPack::View(std::size_t Index) const {
@@ -336,9 +419,13 @@ std::optional<std::string> OwnedValue::ToText() const {
   if (IsBoolean())
     return std::string(AsBoolean() ? "true" : "false");
   if (IsNumber()) {
-    char Buffer[40];
-    std::snprintf(Buffer, sizeof(Buffer), "%.14g", AsNumber());
-    return std::string(Buffer);
+    char Buffer[64];
+    const auto Printed =
+        std::to_chars(Buffer, Buffer + sizeof(Buffer), AsNumber(),
+                      std::chars_format::general, 14);
+    if (Printed.ec == std::errc{})
+      return std::string(Buffer, Printed.ptr);
+    return std::nullopt;
   }
   return std::nullopt;
 }
