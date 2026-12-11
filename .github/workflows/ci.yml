@@ -67,6 +67,23 @@ jobs:
       - name: Test
         run: ctest --test-dir build -C ${{ matrix.config }} --output-on-failure -E luna_bench
 
+      - name: Package Release libraries
+        if: matrix.config == 'Release'
+        run: |
+          cmake --install build --prefix "$PWD/dist" --config Release
+          test -f dist/lib/libluna.a
+          test -f dist/lib/libluna_bundled.a
+          test -f dist/include/luna/luna.hpp
+          test -f dist/include/lua.h
+
+      - name: Upload Release libraries
+        if: matrix.config == 'Release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: luna-${{ matrix.name }}-static
+          path: dist/
+          if-no-files-found: error
+
       # Timing measurements vary between CI machines; the comparison reports
       # potential regressions without blocking the compiler and sanitizer tests.
       - name: Benchmarks
@@ -141,6 +158,28 @@ jobs:
       - name: Test
         run: ctest --test-dir build -C ${{ matrix.config }} --output-on-failure -E luna_bench
 
+      - name: Package Release libraries
+        if: matrix.config == 'Release'
+        run: |
+          cmake --install build --prefix "$PWD/dist" --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($file in @(
+            "dist/lib/luna.lib",
+            "dist/lib/luna_bundled.lib",
+            "dist/include/luna/luna.hpp",
+            "dist/include/lua.h"
+          )) {
+            if (!(Test-Path $file)) { throw "Missing packaged file: $file" }
+          }
+
+      - name: Upload Release libraries
+        if: matrix.config == 'Release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: luna-${{ matrix.name }}-static
+          path: dist/
+          if-no-files-found: error
+
       - name: Benchmarks
         if: matrix.config == 'Release'
         continue-on-error: true
@@ -183,6 +222,21 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure -E luna_bench
+
+      - name: Package Release libraries
+        run: |
+          cmake --install build --prefix "$PWD/dist" --config Release
+          test -f dist/lib/libluna.a
+          test -f dist/lib/libluna_bundled.a
+          test -f dist/include/luna/luna.hpp
+          test -f dist/include/lua.h
+
+      - name: Upload Release libraries
+        uses: actions/upload-artifact@v4
+        with:
+          name: luna-macos-clang-release-static
+          path: dist/
+          if-no-files-found: error
 
       - name: Benchmarks
         continue-on-error: true
