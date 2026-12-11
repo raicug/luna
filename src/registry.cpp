@@ -98,7 +98,8 @@ bool ValidName(std::string_view Name) {
     return false;
   if (Name.front() == '.' || Name.back() == '.')
     return false;
-  return Name.find("..") == std::string_view::npos;
+  return Name.find("..") == std::string_view::npos &&
+         Name.find('\0') == std::string_view::npos;
 }
 
 const char *MetamethodName(OperatorSlot Slot) {
@@ -384,7 +385,7 @@ void LinkBatch(Runtime &R, Batch &Pending, std::string &Error) {
       }
       World.RememberBase(*Info);
       Info->BaseId = Base->Id;
-      Info->BaseOffset = Entry.BaseOffset;
+      Info->BaseCast = Entry.BaseCast;
     }
 
     if (Info->MembersRef == LUA_NOREF) {
@@ -718,8 +719,8 @@ void LinkBatch(Runtime &R, Batch &Pending, std::string &Error) {
 
     if (Entry.Policy.GetKind() == OwnershipPolicy::Kind::Borrowed &&
         lua_type(L, -1) == LUA_TUSERDATA) {
-      auto *Instance = static_cast<Object *>(lua_touserdata(L, -1));
-      if (Instance && Instance->Magic == kObjectMagic &&
+      Object *Instance = CheckedObject(L, -1);
+      if (Instance &&
           static_cast<ObjectTag>(Instance->Tag) == ObjectTag::Borrowed) {
         std::shared_ptr<LifetimeHandle::Control> Control =
             Entry.Policy.GetLifetime().ControlBlock();
@@ -871,7 +872,19 @@ RegistrationResult Commit(Runtime &Core, Batch &&Pending) {
       Error += "' has no values";
       break;
     }
+    for (const StagedEnumValue &Value : Entry.Values)
+      if (Value.Name.find('\0') != std::string::npos) {
+        Error = "enum '" + Entry.Name + "' has an invalid member name";
+        break;
+      }
+    if (!Error.empty())
+      break;
     for (const std::pair<std::string, std::string> &Alias : Entry.Aliases) {
+      if (Alias.first.find('\0') != std::string::npos ||
+          Alias.second.find('\0') != std::string::npos) {
+        Error = "enum '" + Entry.Name + "' has an invalid alias";
+        break;
+      }
       bool Known = false;
       for (const StagedEnumValue &Value : Entry.Values)
         Known = Known || Value.Name == Alias.second;
@@ -931,6 +944,10 @@ RegistrationResult Commit(Runtime &Core, Batch &&Pending) {
                      bool Repeatable) {
       if (!Error.empty())
         return;
+      if (Name.find('\0') != std::string::npos) {
+        Error = "member '" + Entry.Name + "' has an invalid name";
+        return;
+      }
       const auto Added = Side.emplace(Name, Kind);
       if (Added.second || (Repeatable && Added.first->second == Kind))
         return;

@@ -71,6 +71,20 @@ struct Side {
 
 struct Mixed : Side, Root {};
 
+struct VirtualRoot {
+  virtual ~VirtualRoot() = default;
+  double Value = 17.0;
+};
+
+struct VirtualChild : virtual VirtualRoot {
+  double Extra = 5.0;
+};
+
+template <>
+struct luna::detail::RegisteredClassTrait<VirtualRoot> : std::true_type {};
+template <>
+struct luna::detail::RegisteredClassTrait<VirtualChild> : std::true_type {};
+
 template <> struct luna::detail::RegisteredClassTrait<Bag> : std::true_type {};
 template <> struct luna::detail::RegisteredClassTrait<Lazy> : std::true_type {};
 template <> struct luna::detail::RegisteredClassTrait<Root> : std::true_type {};
@@ -1974,10 +1988,12 @@ void TestValuesRoundTrip() {
   bool Extra = false;
   bool Seven = false;
   if (Table) {
-    for (const luna::OwnedTable::Entry &Field : Table->Fields) {
+    for (const luna::OwnedTable::Entry &Field : Table->Fields)
       Extra = Extra || (Field.Key == "extra" && Field.Value.AsString() == "e");
-      Seven = Seven || (Field.Key == "7" && Field.Value.AsString() == "seven");
-    }
+    for (const luna::OwnedTable::KeyedEntry &Field : Table->Keys)
+      Seven = Seven || (Field.Key.IsNumber() &&
+                         Field.Key.AsNumber() == 7.0 &&
+                         Field.Value.AsString() == "seven");
   }
   Check(Extra && Seven,
         "a named field and a number outside the sequence both survive");
@@ -4338,7 +4354,7 @@ void TestRegistrationAndValueCorrections() {
           "numeric key precision fixture compiles");
     const luna::Outcome<luna::OwnedValue> Table =
         S.Call<luna::OwnedValue>("precision");
-    Check(Table.IsSuccess() && Table.Value().FieldCount() == 2,
+    Check(Table.IsSuccess() && Table.Value().KeyCount() == 2,
           "nearby numeric keys retain their identity when copied out");
   }
 
@@ -4483,6 +4499,224 @@ void TestSignalAndOwnershipCorrections() {
     Handle.Invalidate();
     Check(!S.Execute("read(handle())").IsSuccess(),
           "a revoked handle is refused as a bound parameter");
+  }
+}
+
+void TestAuditRuntimeFixes() {
+  {
+    luna::State S;
+    luna::BindingRegistry Registry = S.Bindings();
+    enum class Item { One = 1 };
+    Check(Registry.RegisterEnum<Item>("Items")
+              .Value("One", Item::One)
+              .AsObjects()
+              .Commit()
+              .IsSuccess() &&
+              Registry.RegisterClass<Gadget>("Gadget")
+                  .Field("Value", &Gadget::Value)
+                  .Commit()
+                  .IsSuccess(),
+          "foreign userdata fixture registers");
+    Registry.Register("read", [](Gadget &Value) { return Value.Value; });
+    Check(!S.Execute("read(Items.One)").IsSuccess(),
+          "short foreign userdata is refused without reading its object header");
+  }
+
+  {
+    luna::StateOptions Settings;
+    Settings.Sandbox = true;
+    Settings.IsolateGlobals = true;
+    luna::State S(Settings);
+    bool NestedRan = false;
+    Check(S.Bindings()
+              .RegisterValue("name", [&] {
+                NestedRan = S.Execute("math.extra = 123").IsSuccess();
+                return 42;
+              })
+              .IsSuccess() &&
+              !NestedRan &&
+              S.Execute("assert(math.extra == nil)").IsSuccess(),
+          "a registration factory cannot execute a script during unlock");
+  }
+
+  {
+    luna::TaskHandle Saved;
+    int Done = 0;
+    {
+      luna::State S;
+      (void)luna::RegisterTaskLibrary(S.Bindings());
+      Saved = S.SpawnTask("wait(100)");
+      Saved.OnDone([&Done](const luna::TaskHandle &Ended) {
+        if (Ended.Status() == luna::TaskStatus::Cancelled)
+          ++Done;
+      });
+    }
+    Check(Done == 1 && Saved.IsDone() &&
+              Saved.Status() == luna::TaskStatus::Cancelled,
+          "state destruction settles outstanding task callbacks");
+  }
+
+  {
+    luna::State S;
+    (void)luna::RegisterTaskLibrary(S.Bindings());
+    static int Key = 0;
+    S.Bindings().Register("park", [] { luna::WaitForSignal(&Key); });
+    S.Bindings().Register("wake", [&S] { S.Wake(&Key); });
+    luna::TaskHandle Waiter = S.SpawnTask("park() return 42");
+    (void)S.SpawnTask("for i = 1, 80 do wait(0) end wake()");
+    const luna::ExecutionResult Done =
+        S.Await(Waiter, std::chrono::milliseconds(500));
+    Check(Done.IsSuccess() && Waiter.IsDone() &&
+              Waiter.Results().At(0).AsNumber() == 42.0,
+          "Await continues past 64 other task yields before timing out");
+  }
+
+  {
+    luna::StateOptions Settings;
+    Settings.InstructionBudget = 30;
+    Settings.MaxSynchronousResumes = 12;
+    luna::State S(Settings);
+    (void)luna::RegisterTaskLibrary(S.Bindings());
+    Check(!S.Execute("while true do wait(0) end").IsSuccess() &&
+              S.PendingTasks() == 0,
+          "a synchronous infinite yield loop hits the total resume limit");
+    const luna::ExecutionResult Infinite =
+        S.Execute("wait(math.huge) return 42");
+    Check(!Infinite.IsSuccess() && std::isfinite(S.Statistics().Clock),
+          "an infinite wait cannot corrupt the virtual clock");
+    S.Tick(1e308);
+    const double Before = S.Statistics().Clock;
+    S.Tick(1e308);
+    Check(std::isfinite(Before) && S.Statistics().Clock == Before,
+          "an overflowing finite tick is ignored");
+  }
+
+  {
+    luna::ModuleResolver First;
+    First.Resolve = [](std::string_view, std::string_view)
+        -> std::optional<std::string> { return std::nullopt; };
+    First.Load = [](std::string_view Key) -> std::optional<std::string> {
+      return Key == "shared" ? std::optional<std::string>("return 111")
+                               : std::nullopt;
+    };
+    luna::ModuleResolver Second;
+    Second.Resolve = [](std::string_view Name, std::string_view)
+        -> std::optional<std::string> {
+      return Name == "shared" ? std::optional<std::string>("shared")
+                                : std::nullopt;
+    };
+    Second.Load = [](std::string_view Key) -> std::optional<std::string> {
+      return Key == "shared" ? std::optional<std::string>("return 222")
+                               : std::nullopt;
+    };
+    luna::State S;
+    Check(S.SetModuleResolver(
+               luna::ChainResolvers({std::move(First), std::move(Second)}))
+              .IsSuccess() &&
+              S.Execute("assert(require('shared') == 222)").IsSuccess(),
+          "a chained resolver loads only from the resolver that claimed a key");
+  }
+
+  {
+    luna::State S;
+    std::string Invalid("value\0extra", 11);
+    Check(!S.Bindings().Register(Invalid, [] { return 1; }).IsSuccess() &&
+              !S.Get<double>(Invalid).IsSuccess(),
+          "embedded NUL characters cannot truncate registration or host paths");
+  }
+}
+
+void TestAuditDataFixes() {
+  {
+    luna::State S;
+    luna::BindingRegistry Registry = S.Bindings();
+    Check(Registry.RegisterClass<VirtualRoot>("VirtualRoot")
+              .Field("Value", &VirtualRoot::Value)
+              .Commit()
+              .IsSuccess() &&
+              Registry.RegisterClass<VirtualChild>("VirtualChild")
+                  .BaseOf<VirtualRoot>("VirtualRoot")
+                  .Factory("new", [] { return std::make_shared<VirtualChild>(); })
+                  .Commit()
+                  .IsSuccess(),
+          "a virtual base class registers without invalid pointer arithmetic");
+    Registry.Register("readVirtual", [](VirtualRoot &Base) {
+      return Base.Value;
+    });
+    Check(S.Execute("assert(readVirtual(VirtualChild.new()) == 17)").IsSuccess(),
+          "a virtual base parameter receives the actual adjusted pointer");
+  }
+
+  {
+    luna::State S;
+    (void)S.Execute("function keys() return {[42] = 'number', "
+                    "['42'] = 'string', [true] = 'bool', "
+                    "['true'] = 'text'} end");
+    const luna::Outcome<luna::OwnedValue> Taken =
+        S.Call<luna::OwnedValue>("keys");
+    Check(Taken.IsSuccess() && Taken.Value().FieldCount() == 2 &&
+              Taken.Value().KeyCount() == 2,
+          "number, boolean and string keys remain distinct in OwnedValue");
+    if (Taken) {
+      const luna::Outcome<std::string> Encoded =
+          luna::Serialize(Taken.Value());
+      const luna::Outcome<luna::OwnedValue> Decoded =
+          Encoded ? luna::Deserialize(Encoded.Value())
+                  : luna::Outcome<luna::OwnedValue>(
+                        luna::ErrorDiagnostic(luna::ErrorCategory::Runtime,
+                                              "encode failed"));
+      Check(Decoded.IsSuccess() && Decoded.Value().KeyCount() == 2 &&
+                S.Set("roundtrip", Decoded.Value()).IsSuccess() &&
+                S.Execute("assert(roundtrip[42] == 'number' and "
+                          "roundtrip['42'] == 'string' and "
+                          "roundtrip[true] == 'bool' and "
+                          "roundtrip['true'] == 'text')").IsSuccess(),
+            "typed table keys survive owned binary serialization and back");
+      Check(!luna::ToJson(Taken.Value()).IsSuccess(),
+            "JSON refuses table keys that collide after string conversion");
+    }
+  }
+
+  {
+    luna::SerializeOptions Limits;
+    Limits.MaxJsonBytes = 4;
+    Limits.MaxJsonElements = 2;
+    Check(!luna::FromJson("[1,2]", Limits).IsSuccess(),
+          "JSON input byte limits are enforced");
+    Limits.MaxJsonBytes = 8;
+    Check(!luna::FromJson("[1,2]", Limits).IsSuccess(),
+          "JSON total element limits are enforced");
+    Limits.MaxJsonElements = 3;
+    Check(luna::FromJson("[1,2]", Limits).IsSuccess(),
+          "JSON input exactly at its element limit is allowed");
+
+    luna::State S;
+    Check(luna::RegisterSerialization(S.Bindings()).IsSuccess() &&
+              S.Execute("function nulkey() "
+                        "return serialize.tojson({[string.char(97,0,98)] = 7}) "
+                        "end").IsSuccess(),
+          "JSON NUL key fixture compiles");
+    const luna::Outcome<std::string> Text = S.Call<std::string>("nulkey");
+    Check(Text.IsSuccess() &&
+              Text.Value().find("a\\u0000b") != std::string::npos,
+          "script JSON preserves embedded NUL key characters");
+  }
+
+  {
+    luna::State S;
+    static int Key = 0;
+    S.Bindings().Register("park", [] { luna::WaitForSignal(&Key); });
+    std::vector<luna::TaskHandle> Waiters;
+    for (int Index = 0; Index < 128; ++Index)
+      Waiters.push_back(S.SpawnTask("park() return 1"));
+    Check(S.HasWaiters(&Key), "many waiters can share one signal key");
+    S.Wake(&Key);
+    S.Tick(0);
+    const bool AllDone = std::all_of(
+        Waiters.begin(), Waiters.end(),
+        [](const luna::TaskHandle &Task) { return Task.IsDone(); });
+    Check(AllDone && !S.HasWaiters(&Key),
+          "indexed wakes resume all waiters and clear the wait counts");
   }
 }
 
@@ -4702,6 +4936,8 @@ int main() {
   TestSchedulerCorrections();
   TestRegistrationAndValueCorrections();
   TestSignalAndOwnershipCorrections();
+  TestAuditRuntimeFixes();
+  TestAuditDataFixes();
   TestStatePool();
   std::printf("\n%d checks, %d failure%s\n", Cases, Failures,
               Failures == 1 ? "" : "s");

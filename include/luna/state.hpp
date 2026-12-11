@@ -135,6 +135,9 @@ struct StateOptions {
   std::size_t MaxPendingTasks = 0;
   // Only the due tasks Tick resumes; immediate Spawn and Execute run as before.
   std::size_t MaxResumesPerTick = 0;
+  // Limits one synchronous Execute, Chunk::Call or ReloadModule.
+  // Zero disables the limit.
+  std::size_t MaxSynchronousResumes = 10000;
 };
 
 // Returns the source of the module a script asked for with require(Name), or

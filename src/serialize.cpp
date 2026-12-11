@@ -14,6 +14,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace luna {
@@ -140,14 +141,19 @@ bool EncodeOwned(const OwnedValue &Value, std::string &Out,
       for (const OwnedValue &Item : Table->Items)
         if (!EncodeOwned(Item, Out, Options, Depth + 1, Error))
           return false;
-    PutVarint(Out, Table ? Table->Fields.size() : 0);
-    if (Table)
+    PutVarint(Out, Table ? Table->Fields.size() + Table->Keys.size() : 0);
+    if (Table) {
       for (const OwnedTable::Entry &Field : Table->Fields) {
         Out += static_cast<char>(kString);
         PutString(Out, Field.Key);
         if (!EncodeOwned(Field.Value, Out, Options, Depth + 1, Error))
           return false;
       }
+      for (const OwnedTable::KeyedEntry &Field : Table->Keys)
+        if (!EncodeOwned(Field.Key, Out, Options, Depth + 1, Error) ||
+            !EncodeOwned(Field.Value, Out, Options, Depth + 1, Error))
+          return false;
+    }
     return true;
   }
   case ValueCategory::Userdata: {
@@ -230,18 +236,15 @@ bool DecodeOwned(Cursor &In, OwnedValue &Out, const SerializeOptions &Options,
       if (!DecodeOwned(In, Key, Options, Depth + 1, Error) ||
           !DecodeOwned(In, Field, Options, Depth + 1, Error))
         return false;
-      std::string Name;
       if (Key.Kind() == ValueCategory::String)
-        Name = std::string(Key.AsString());
-      else if (Key.Kind() == ValueCategory::Number)
-        Name = KeyText(Key.AsNumber());
-      else if (Key.Kind() == ValueCategory::Boolean)
-        Name = Key.AsBoolean() ? "true" : "false";
+        Out.SetField(Key.AsString(), std::move(Field));
+      else if (Key.Kind() == ValueCategory::Number ||
+               Key.Kind() == ValueCategory::Boolean)
+        Out.SetKey(std::move(Key), std::move(Field));
       else {
         Error = "a table key is not a string, number or boolean";
         return false;
       }
-      Out.SetField(Name, std::move(Field));
     }
     return true;
   }
@@ -292,8 +295,8 @@ bool EncodeLua(lua_State *L, int Index, std::string &Out,
     return true;
   }
   case LUA_TUSERDATA: {
-    const auto *Instance = static_cast<const Object *>(lua_touserdata(L, Index));
-    if (!Instance || Instance->Magic != kObjectMagic) {
+    const Object *Instance = CheckedObject(L, Index);
+    if (!Instance) {
       Error = "cannot serialize a userdata luna did not make";
       return false;
     }
@@ -583,7 +586,8 @@ bool WriteJson(const OwnedValue &Value, std::string &Out, bool Pretty,
     return true;
   case ValueCategory::Table: {
     const OwnedTable *Table = Value.AsTable();
-    const bool HasFields = Table && !Table->Fields.empty();
+    const bool HasFields =
+        Table && (!Table->Fields.empty() || !Table->Keys.empty());
     if (!HasFields) {
       Out += '[';
       bool First = true;
@@ -603,9 +607,14 @@ bool WriteJson(const OwnedValue &Value, std::string &Out, bool Pretty,
     }
     Out += '{';
     bool First = true;
+    std::unordered_set<std::string> Names;
     auto Member = [&](std::string_view Key, const OwnedValue &Field) {
       if (!ValidUtf8(Key)) {
         Error = "a JSON key contains invalid UTF-8";
+        return false;
+      }
+      if (!Names.emplace(Key).second) {
+        Error = "JSON table keys collide after conversion to strings";
         return false;
       }
       if (!First)
@@ -622,6 +631,18 @@ bool WriteJson(const OwnedValue &Value, std::string &Out, bool Pretty,
     for (const OwnedTable::Entry &Field : Table->Fields)
       if (!Member(Field.Key, Field.Value))
         return false;
+    for (const OwnedTable::KeyedEntry &Field : Table->Keys) {
+      const OwnedValue &Key = Field.Key;
+      if (Key.IsNumber() && !std::isfinite(Key.AsNumber())) {
+        Error = "JSON table keys must be finite";
+        return false;
+      }
+      const std::string Name = Key.IsNumber() ? KeyText(Key.AsNumber())
+                                             : Key.AsBoolean() ? "true"
+                                                               : "false";
+      if (!Member(Name, Field.Value))
+        return false;
+    }
     NewLine(Out, Pretty, Depth);
     Out += '}';
     return true;
@@ -639,6 +660,8 @@ struct JsonParser {
   std::string_view Text;
   std::size_t At = 0;
   std::string Error;
+  std::size_t MaxElements = 0;
+  std::size_t Elements = 0;
 
   void Space() {
     while (At < Text.size() && (Text[At] == ' ' || Text[At] == '\t' ||
@@ -760,6 +783,8 @@ struct JsonParser {
   }
 
   bool Value(OwnedValue &Out, std::size_t Depth) {
+    if (MaxElements != 0 && ++Elements > MaxElements)
+      return Fail("JSON contains too many elements");
     if (Depth > 256)
       return Fail("JSON nests too deeply");
     Space();
@@ -920,17 +945,23 @@ bool ReadForJson(lua_State *L, int Index, OwnedValue &Out,
   }
   lua_pushnil(L);
   while (lua_next(L, Table) != 0) {
-    std::string Key;
+    std::string Name;
+    OwnedValue Key;
     bool Keep = true;
-    if (lua_type(L, -2) == LUA_TSTRING) {
-      Key = lua_tostring(L, -2);
-    } else if (lua_type(L, -2) == LUA_TNUMBER) {
+    const int Kind = lua_type(L, -2);
+    if (Kind == LUA_TSTRING) {
+      std::size_t KeyLength = 0;
+      const char *Text = lua_tolstring(L, -2, &KeyLength);
+      Name.assign(Text, KeyLength);
+    } else if (Kind == LUA_TNUMBER) {
       const double Number = lua_tonumber(L, -2);
       Keep = !(Number >= 1.0 && Number <= Length && std::floor(Number) == Number);
-      Key = KeyText(Number);
+      Key = OwnedValue::Number(Number);
+    } else if (Kind == LUA_TBOOLEAN) {
+      Key = OwnedValue::Boolean(lua_toboolean(L, -2) != 0);
     } else {
       lua_pop(L, 2);
-      Error = "a JSON object key must be a string or a number";
+      Error = "a JSON object key must be a string, number or boolean";
       return false;
     }
     if (Keep) {
@@ -939,7 +970,10 @@ bool ReadForJson(lua_State *L, int Index, OwnedValue &Out,
         lua_pop(L, 2);
         return false;
       }
-      Out.SetField(Key, std::move(Field));
+      if (Kind == LUA_TSTRING)
+        Out.SetField(Name, std::move(Field));
+      else
+        Out.SetKey(std::move(Key), std::move(Field));
     }
     lua_pop(L, 1);
   }
@@ -1020,8 +1054,13 @@ Outcome<std::string> ToJson(const OwnedValue &Value, bool Pretty) {
   return Outcome<std::string>(std::move(Out));
 }
 
-Outcome<OwnedValue> FromJson(std::string_view Text) {
+Outcome<OwnedValue> FromJson(std::string_view Text,
+                             const SerializeOptions &Options) {
+  if (Options.MaxJsonBytes != 0 && Text.size() > Options.MaxJsonBytes)
+    return Outcome<OwnedValue>(ErrorDiagnostic(
+        ErrorCategory::Runtime, "JSON exceeds its byte limit"));
   detail::JsonParser Parser{Text};
+  Parser.MaxElements = Options.MaxJsonElements;
   OwnedValue Value;
   if (Parser.Value(Value, 0)) {
     Parser.Space();
@@ -1074,8 +1113,8 @@ RegistrationResult RegisterSerialization(BindingRegistry Registry,
                             throw std::runtime_error(Text.Message());
                           return std::move(Text).Value();
                         })
-      .RegisterFunction("fromjson", [](std::string Text) {
-        Outcome<OwnedValue> Value = FromJson(Text);
+      .RegisterFunction("fromjson", [Shared](std::string Text) {
+        Outcome<OwnedValue> Value = FromJson(Text, *Shared);
         if (!Value)
           throw std::runtime_error(Value.Message());
         return std::move(Value).Value();

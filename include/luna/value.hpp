@@ -181,9 +181,12 @@ public:
   // A table: the sequence, then the named fields. Out of range reads as nil.
   [[nodiscard]] std::size_t Size() const noexcept;
   [[nodiscard]] std::size_t FieldCount() const noexcept;
+  [[nodiscard]] std::size_t KeyCount() const noexcept;
   [[nodiscard]] const OwnedValue &Element(std::size_t Index) const noexcept;
   [[nodiscard]] std::string_view FieldName(std::size_t Index) const noexcept;
   [[nodiscard]] const OwnedValue &Field(std::string_view Name) const noexcept;
+  [[nodiscard]] const OwnedValue &KeyAt(std::size_t Index) const noexcept;
+  [[nodiscard]] const OwnedValue &KeyValue(std::size_t Index) const noexcept;
 
   // A userdata: its class, its tostring text, whether it was usable when read,
   // and the object it wrapped.
@@ -246,6 +249,7 @@ public:
   }
 
   OwnedValue &SetField(std::string_view Name, OwnedValue FieldValue);
+  OwnedValue &SetKey(OwnedValue Key, OwnedValue FieldValue);
   OwnedValue &Append(OwnedValue Item);
   [[nodiscard]] const Payload &Get() const noexcept { return Data; }
 
@@ -258,7 +262,12 @@ struct OwnedTable {
     std::string Key;
     OwnedValue Value;
   };
+  struct KeyedEntry {
+    OwnedValue Key;
+    OwnedValue Value;
+  };
   std::vector<Entry> Fields;
+  std::vector<KeyedEntry> Keys;
   std::vector<OwnedValue> Items;
 };
 

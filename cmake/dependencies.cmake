@@ -1,5 +1,10 @@
 include(FetchContent)
 
+# Luau's older minimum CMake version must not discard local option values.
+if(NOT DEFINED CMAKE_POLICY_DEFAULT_CMP0077)
+    set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+endif()
+
 set(LUNA_LUAU_VERSION "0.730" CACHE STRING "Pinned Luau revision")
 
 # Allow an already-populated Luau checkout to be used instead of a network
@@ -7,12 +12,22 @@ set(LUNA_LUAU_VERSION "0.730" CACHE STRING "Pinned Luau revision")
 set(LUNA_LUAU_SOURCE "" CACHE PATH "Existing Luau source tree to build against")
 
 # Luau builds a CLI and a test harness by default; luna wants neither.
-set(LUAU_BUILD_CLI OFF CACHE BOOL "" FORCE)
-set(LUAU_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(LUAU_BUILD_WEB OFF CACHE BOOL "" FORCE)
-set(LUAU_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+if(NOT DEFINED LUAU_BUILD_CLI)
+    set(LUAU_BUILD_CLI OFF)
+endif()
+if(NOT DEFINED LUAU_BUILD_TESTS)
+    set(LUAU_BUILD_TESTS OFF)
+endif()
+if(NOT DEFINED LUAU_BUILD_WEB)
+    set(LUAU_BUILD_WEB OFF)
+endif()
+if(NOT DEFINED LUAU_BUILD_SHARED)
+    set(LUAU_BUILD_SHARED OFF)
+endif()
 
-if(LUNA_LUAU_SOURCE)
+if(TARGET Luau.VM AND TARGET Luau.Compiler)
+    # Reuse a Luau dependency supplied by the parent build.
+elseif(LUNA_LUAU_SOURCE)
     if(NOT EXISTS "${LUNA_LUAU_SOURCE}/CMakeLists.txt")
         # The path lives in CMakeCache.txt, so it outlives the checkout it named;
         # say how to get out of that rather than only that it is wrong.

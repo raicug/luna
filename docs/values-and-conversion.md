@@ -105,8 +105,10 @@ Tables are copy-on-write. Copying an `OwnedValue` is cheap, and adding to a copy
 | `ToNumber()`, `ToBoolean()` | The value as a `std::optional` |
 | `ToText()` | A string, number or boolean as text; nothing for the rest |
 | `Size()`, `Element(i)` | The table's sequence |
-| `FieldCount()`, `FieldName(i)`, `Field(name)` | The table's named fields |
-| `AsTable()` | The table itself, as an `OwnedTable` with `Items` and `Fields` |
+| `FieldCount()`, `FieldName(i)`, `Field(name)` | The table's string fields |
+| `KeyCount()`, `KeyAt(i)`, `KeyValue(i)` | Numeric and boolean keys and their values |
+| `SetKey(key, value)` | Adds or replaces a numeric or boolean key |
+| `AsTable()` | The table itself, as an `OwnedTable` with `Items`, `Fields` and `Keys` |
 | `AsInstance()` | For an instance: its class name, its `tostring` text, whether it is still usable, and the object when the host shares it |
 
 ### What a script value becomes
@@ -114,7 +116,7 @@ Tables are copy-on-write. Copying an `OwnedValue` is cheap, and adding to a copy
 | Script value | `OwnedValue` |
 | --- | --- |
 | `nil`, a boolean, a number, a string | the same |
-| a table | The sequence `1..#t` keeps its positions, holes included, as items. Every other key becomes a named field; a number outside the sequence becomes its text (`[7]` becomes the field `"7"`). |
+| a table | The sequence `1..#t` keeps its positions, holes included, as items. String fields and numeric or boolean keys outside the sequence remain distinct. |
 | a shared instance (made from a `std::shared_ptr<T>` or `Instance<T>`) | the same instance, which can go back into a script |
 | an instance the script owns, or a borrowed one | a description: class name, text and address. It cannot go back into a script. |
 | a function, a thread | its category only |

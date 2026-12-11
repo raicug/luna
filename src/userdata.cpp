@@ -80,6 +80,26 @@ bool IsObjectUsable(const Object *Instance) noexcept {
   return Instance && IsUsable(Instance);
 }
 
+Object *CheckedObject(lua_State *L, int Index) noexcept {
+  if (lua_type(L, Index) != LUA_TUSERDATA)
+    return nullptr;
+  const int Tag = lua_userdatatag(L, Index);
+  const int Size = lua_objlen(L, Index);
+  if (Tag == LUA_UTAG_LIMIT
+          ? Size != static_cast<int>(sizeof(Object) + sizeof(lua_Destructor))
+          : Size != static_cast<int>(sizeof(Object)))
+    return nullptr;
+  auto *Instance = static_cast<Object *>(lua_touserdata(L, Index));
+  if (!Instance || Instance->Magic != kObjectMagic)
+    return nullptr;
+  Model *World = ModelFromLua(L);
+  const ClassInfo *Info = World ? World->Class(Instance->ClassId) : nullptr;
+  if (!Info || (Info->Tagged ? Tag != static_cast<int>(Info->Id)
+                            : Tag != LUA_UTAG_LIMIT))
+    return nullptr;
+  return Instance;
+}
+
 std::shared_ptr<Liveness> LivenessOf(void *VM) noexcept {
   Runtime *R = RuntimeFromLua(static_cast<lua_State *>(VM));
   return R ? R->Token : nullptr;
@@ -102,8 +122,8 @@ bool ReadUserdataPointer(lua_State *L, int Index, TypeId ClassId, void **Out,
     return false;
   }
 
-  auto *Instance = static_cast<Object *>(lua_touserdata(L, Index));
-  if (!Instance || Instance->Magic != kObjectMagic) {
+  Object *Instance = CheckedObject(L, Index);
+  if (!Instance) {
     Why = "expected an instance, got a foreign userdata";
     return false;
   }
@@ -135,8 +155,8 @@ bool ReadBasePointer(lua_State *L, int Index, TypeId ClassId,
   if (lua_type(L, Index) != LUA_TUSERDATA)
     return false;
 
-  auto *Instance = static_cast<Object *>(lua_touserdata(L, Index));
-  if (!Instance || Instance->Magic != kObjectMagic || !IsUsable(Instance))
+  Object *Instance = CheckedObject(L, Index);
+  if (!Instance || !IsUsable(Instance))
     return false;
 
   Model *World = ModelFromLua(L);
@@ -161,8 +181,8 @@ bool StoreSharedPointer(lua_State *L, int Index, TypeId ClassId,
     return false;
   }
 
-  auto *Instance = static_cast<Object *>(lua_touserdata(L, Index));
-  if (!Instance || Instance->Magic != kObjectMagic) {
+  Object *Instance = CheckedObject(L, Index);
+  if (!Instance) {
     Why = "expected an instance, got a foreign userdata";
     return false;
   }
@@ -208,8 +228,8 @@ bool PushInterned(lua_State *L, int Ref, const void *Key) {
   lua_rawget(L, -2);
   lua_remove(L, -2);
   if (lua_type(L, -1) == LUA_TUSERDATA) {
-    const auto *Instance = static_cast<const Object *>(lua_touserdata(L, -1));
-    if (Instance && Instance->Magic == kObjectMagic)
+    const Object *Instance = CheckedObject(L, -1);
+    if (Instance)
       return true;
   }
   lua_pop(L, 1);
@@ -263,9 +283,8 @@ bool ReadHandleInstance(lua_State *L, int Index, TypeId ClassId, void **Subject,
     Why = std::string("expected a handle, got ") + LuaTypeName(L, Index);
     return false;
   }
-  auto *Instance = static_cast<Object *>(lua_touserdata(L, Index));
-  if (!Instance || Instance->Magic != kObjectMagic ||
-      Instance->Padding[0] != kHandleInstance) {
+  Object *Instance = CheckedObject(L, Index);
+  if (!Instance || Instance->Padding[0] != kHandleInstance) {
     Why = "expected a handle, got an instance that is not one";
     return false;
   }
@@ -323,7 +342,7 @@ bool PushSharedInstance(lua_State *L, const void *TypeToken,
   if (Info->Interned && PushInterned(L, Info->InternRef, Subject.get())) {
     // The first return may have been borrowed. Keep the same Lua identity,
     // but retain ownership once a shared_ptr is returned for that object.
-    auto *Instance = static_cast<Object *>(lua_touserdata(L, -1));
+    Object *Instance = CheckedObject(L, -1);
     if (Instance && static_cast<ObjectTag>(Instance->Tag) ==
                         ObjectTag::Borrowed) {
       Instance->Shared = std::move(Subject);
@@ -365,6 +384,10 @@ bool PushInstanceByToken(lua_State *L, const void *TypeToken,
 namespace {
 InvokeThunk DirectThunk(lua_State *L, int Index) {
   if (lua_type(L, Index) != LUA_TUSERDATA)
+    return nullptr;
+  if (lua_userdatatag(L, Index) != LUA_UTAG_LIMIT ||
+      lua_objlen(L, Index) <
+          static_cast<int>(sizeof(CallableHeader) + sizeof(lua_Destructor)))
     return nullptr;
   const auto *Header =
       static_cast<const CallableHeader *>(lua_touserdata(L, Index));
@@ -490,9 +513,8 @@ void RebuildMethods(lua_State *L, Model &World, ClassInfo &Info) {
 int ClassNamecall(lua_State *L) {
   const char *Name = lua_namecallatom(L, nullptr);
   if (Name && lua_type(L, 1) == LUA_TUSERDATA) {
-    const auto *Instance = static_cast<const Object *>(lua_touserdata(L, 1));
-    Model *World =
-        Instance && Instance->Magic == kObjectMagic ? ModelFromLua(L) : nullptr;
+    const Object *Instance = CheckedObject(L, 1);
+    Model *World = Instance ? ModelFromLua(L) : nullptr;
     if (ClassInfo *Info = World ? World->Class(Instance->ClassId) : nullptr) {
       if (Info->MethodsGeneration != World->Generation())
         RebuildMethods(L, *World, *Info);
@@ -558,8 +580,8 @@ int ClassIsA(lua_State *L) {
     luaL_error(L, "IsA expects an instance and a class name");
   }
 
-  auto *Instance = static_cast<Object *>(lua_touserdata(L, 1));
-  if (!Instance || Instance->Magic != kObjectMagic) {
+  Object *Instance = CheckedObject(L, 1);
+  if (!Instance) {
     luaL_error(L, "IsA expects an instance");
   }
 

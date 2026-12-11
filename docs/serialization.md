@@ -61,8 +61,11 @@ Two bytes, `LS`, then a version byte, then one value: `nil`, a boolean, a number
 | `EncodeInstance` | none | Turns an instance into bytes, or returns nothing to refuse it |
 | `DecodeInstance` | none | Rebuilds an instance from its class name and those bytes, or returns nothing to refuse |
 | `MaxDepth` | 64 | How deep tables may nest |
+| `MaxDecodeBytes` | 0, unlimited | Maximum binary input bytes accepted |
+| `MaxJsonBytes` | 0, unlimited | Maximum JSON input bytes accepted |
+| `MaxJsonElements` | 0, unlimited | Maximum JSON values parsed, including the root |
 
-Data that is not luna's, comes from another version of the format, is cut short or has bytes left over is refused. An `OwnedValue` keeps only string keys, so `Deserialize` turns a number key outside the sequence into its text, as reading a table into an `OwnedValue` does. Decoding in a script keeps it a number.
+Data that is not luna's, comes from another version of the format, is cut short or has bytes left over is refused. An `OwnedValue` keeps string fields, numeric keys and boolean keys separately, so `Deserialize` preserves all three without collisions.
 
 ## Instances
 
@@ -90,7 +93,7 @@ The encoder sees the instance as an `InstanceRef`. `Object` is set for an instan
 | Luau | JSON |
 | --- | --- |
 | A table with only a sequence | An array |
-| Any other table | An object, with its sequence under `"1"`, `"2"` and so on, and number keys as text |
+| Any other table | An object, with its sequence under `"1"`, `"2"` and so on, and number and boolean keys as text |
 | An empty table | `[]` |
 | `nil` | `null` |
 | A number | A number. A whole number is written without a fraction. NaN and the infinities are an error. |
@@ -98,7 +101,7 @@ The encoder sees the instance as an `InstanceRef`. `Object` is set for an instan
 
 Reading JSON, an object becomes a table with string keys and an array becomes a sequence, with a `null` in it as a hole. A `null` field is left out. Strings are UTF-8, and `\u` escapes, surrogate pairs included, are decoded. JSON nested more than 256 deep is refused.
 
-A script's `tojson` refuses a table that contains itself, and a function or instance anywhere in the value.
+A script's `tojson` refuses a table that contains itself, a function or instance anywhere in the value, and different keys that would become the same string in JSON (such as `[1]` and `["1"]`). Keys with embedded NUL bytes are escaped rather than truncated. Pass `SerializeOptions` to `FromJson` to enforce JSON byte and element limits, or to `RegisterSerialization` to enforce them in scripts.
 
 ## What it costs
 

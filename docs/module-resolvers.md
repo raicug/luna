@@ -38,7 +38,7 @@ The key is what the module is called everywhere: the `require` cache, `LoadedMod
 | --- | --- |
 | `DirectoryResolver(root[, aliases])` | Files under `root`; see below |
 | `MapResolver(sources)` | Sources held in memory, keyed by name, with names resolved as `DirectoryResolver` does |
-| `ChainResolvers({...})` | Asks each resolver in turn. The first that resolves a name wins, and a key loads from the first that has it. |
+| `ChainResolvers({...})` | Asks each resolver in turn. The resolver that claims a key also loads it; a key claimed by different resolvers is refused as ambiguous. |
 | `ModuleWatcher::Resolver([aliases])` | A `DirectoryResolver` whose loads the watcher records, for [hot reloading](hot-reloading.md#watching-files) |
 
 ### DirectoryResolver

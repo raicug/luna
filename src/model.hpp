@@ -44,7 +44,7 @@ struct ClassInfo {
   std::vector<std::string_view> Aliases;
   TypeId Id = NoType;
   TypeId BaseId = NoType;
-  std::ptrdiff_t BaseOffset = 0;
+  void *(*BaseCast)(void *) = nullptr;
   const void *Token = nullptr;
   int MetatableRef = LUA_NOREF;
   int MembersRef = LUA_NOREF;
@@ -219,7 +219,7 @@ private:
   struct BaseUndo {
     TypeId Id = NoType;
     TypeId Base = NoType;
-    std::ptrdiff_t Offset = 0;
+    void *(*Cast)(void *) = nullptr;
   };
   std::vector<SymbolEdit> SymbolEdits_;
   std::vector<SlotUndo> SlotLog_;

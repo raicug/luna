@@ -88,17 +88,17 @@ ClassInfo *Model::FindOrNull(std::string_view Name) noexcept {
 bool Model::RebaseTo(TypeId From, TypeId Ancestor,
                      void *&Pointer) const noexcept {
   TypeId Current = From;
-  std::ptrdiff_t Offset = 0;
+  void *Adjusted = Pointer;
   for (std::size_t Guard = 0; Current != NoType && Guard <= Classes.size();
        ++Guard) {
     if (Current == Ancestor) {
-      Pointer = static_cast<char *>(Pointer) + Offset;
+      Pointer = Adjusted;
       return true;
     }
     const ClassInfo *Info = Class(Current);
-    if (!Info)
+    if (!Info || !Info->BaseCast)
       return false;
-    Offset += Info->BaseOffset;
+    Adjusted = Info->BaseCast(Adjusted);
     Current = Info->BaseId;
   }
   return false;
@@ -459,7 +459,7 @@ void Model::RememberSlot(int TableIndex, std::string_view Key) {
 }
 
 void Model::RememberBase(const ClassInfo &Info) {
-  BaseLog_.push_back(BaseUndo{Info.Id, Info.BaseId, Info.BaseOffset});
+  BaseLog_.push_back(BaseUndo{Info.Id, Info.BaseId, Info.BaseCast});
 }
 
 void Model::Seal() noexcept {
@@ -569,7 +569,7 @@ void Model::Rollback(const Checkpoint &Before) {
   for (std::size_t Index = BaseLog_.size(); Index-- > 0;) {
     if (ClassInfo *Owner = Class(BaseLog_[Index].Id)) {
       Owner->BaseId = BaseLog_[Index].Base;
-      Owner->BaseOffset = BaseLog_[Index].Offset;
+      Owner->BaseCast = BaseLog_[Index].Cast;
     }
   }
 

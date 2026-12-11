@@ -29,7 +29,7 @@ for (int frame = 0; frame < 240; ++frame)
 | `Spawn(source[, name])` | Starts a task and returns its handle at its first suspension. The host must call `Tick` for it to continue. Returns 0 if the source does not compile. |
 | `SpawnTask(source[, name[, budget]])` | Like `Spawn`, and returns a [`TaskHandle`](async.md#task-handles) that keeps the result |
 | `Load(source[, name])` | Compiles once into a `Chunk` that can run many times; see [Chunks](#chunks) |
-| `Tick(dt)` | Moves the clock forward by a finite `dt` and resumes due tasks (subject to an optional resume limit) |
+| `Tick(dt)` | Moves the clock forward by a finite, non-overflowing `dt` and resumes due tasks (subject to an optional resume limit) |
 | `Cancel(handle)` | Drops a suspended or waiting task. False if it is already finished or currently executing. |
 | `PendingTasks()` | How many tasks are alive |
 | `TaskSlots()` | Scheduler entries, finished ones not yet reclaimed included |
@@ -44,7 +44,7 @@ if (!result)
 
 ### Execute and the clock
 
-When a script run by `Execute` waits, `Execute` moves the shared clock to the wake time and carries on. Every other task that comes due on the way runs too, so a single `wait(3600)` moves every task's time on by an hour. When the host should control time, use `Spawn` and `Tick`.
+When a script run by `Execute` waits, `Execute` moves the shared clock to the wake time and carries on. Every other task that comes due on the way runs too, so a single `wait(3600)` moves every task's time on by an hour. Infinite or overflowing delays are refused. A synchronous call with an endless series of yields fails at `MaxSynchronousResumes` (10,000 by default). When the host should control time, use `Spawn` and `Tick`.
 
 If the script parks on an event instead, `Execute` returns at once with `IsSuccess()` and `IsPending()` both true: the script has not finished, and a later `Tick` will finish it. A finished script is never pending.
 

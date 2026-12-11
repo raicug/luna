@@ -21,19 +21,9 @@ namespace luna {
 namespace detail {
 TypeId ClassIdForToken(lua_State *L, const void *Token) noexcept;
 
-// Distance from a T to its B subobject, measured on real storage because an
-// optimiser folds the null-pointer trick to zero.
-template <class T, class B> std::ptrdiff_t BaseOffsetOf() {
-  static const std::ptrdiff_t Offset = [] {
-    struct Aligned {
-      alignas(T) unsigned char Bytes[sizeof(T)];
-    };
-    static Aligned Storage{};
-    T *Derived = reinterpret_cast<T *>(&Storage);
-    B *Base = static_cast<B *>(Derived);
-    return reinterpret_cast<char *>(Base) - reinterpret_cast<char *>(Derived);
-  }();
-  return Offset;
+// Upcasts the actual object, including virtual and multiple inheritance.
+template <class T, class B> void *BasePointer(void *Pointer) noexcept {
+  return static_cast<B *>(static_cast<T *>(Pointer));
 }
 
 using InvokeThunk = int (*)(lua_State *, void *);
@@ -779,7 +769,7 @@ struct StagedClass {
   std::shared_ptr<LifetimeHandle::Control> Lifetime;
   bool Interned = false;
   const void *BaseToken = nullptr;
-  std::ptrdiff_t BaseOffset = 0;
+  void *(*BaseCast)(void *) = nullptr;
   std::vector<StagedCall> Calls;
   std::vector<StagedProperty> Properties;
   std::vector<StagedField> Fields;
@@ -1136,7 +1126,7 @@ public:
     static_assert(std::is_base_of_v<B, T>, "BaseOf requires a base of T");
     Staged_.BaseName = std::string(BaseName);
     Staged_.BaseToken = static_cast<const void *>(&detail::TypeToken<B>);
-    Staged_.BaseOffset = detail::BaseOffsetOf<T, B>();
+    Staged_.BaseCast = &detail::BasePointer<T, B>;
     return *this;
   }
 

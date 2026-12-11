@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -37,8 +38,8 @@ OwnedValue ReadOwned(lua_State *L, int Index, int Depth) {
   case LUA_TUSERDATA: {
     // Described as it was when read. Only an object the host shares is kept
     // alive, because only that one can go back into Lua.
-    auto *Instance = static_cast<Object *>(lua_touserdata(L, Index));
-    if (!Instance || Instance->Magic != kObjectMagic)
+    Object *Instance = CheckedObject(L, Index);
+    if (!Instance)
       return OwnedValue::FromOpaque(ValueCategory::Userdata);
 
     Model *World = ModelFromLua(L);
@@ -101,11 +102,14 @@ OwnedValue ReadOwned(lua_State *L, int Index, int Depth) {
         const double Key = lua_tonumber(L, KeyIndex);
         const bool InSequence =
             Key >= 1.0 && Key <= Length && std::floor(Key) == Key;
-        if (!InSequence) {
-          char Buffer[40];
-          std::snprintf(Buffer, sizeof(Buffer), "%.17g", Key);
-          Result.SetField(Buffer, ReadOwned(L, ValueIndex, Depth + 1));
-        }
+        if (!InSequence)
+          Result.SetKey(OwnedValue::Number(Key),
+                        ReadOwned(L, ValueIndex, Depth + 1));
+      } else if (lua_type(L, KeyIndex) == LUA_TBOOLEAN) {
+        Result.SetKey(OwnedValue::Boolean(lua_toboolean(L, KeyIndex) != 0),
+                      ReadOwned(L, ValueIndex, Depth + 1));
+      } else {
+        throw MarshalError("a table key is not a string, number or boolean");
       }
 
       lua_pop(L, 1);
@@ -150,6 +154,34 @@ OwnedValue &OwnedValue::SetField(std::string_view Name, OwnedValue FieldValue) {
   return *this;
 }
 
+OwnedValue &OwnedValue::SetKey(OwnedValue Key, OwnedValue FieldValue) {
+  if ((!Key.IsNumber() && !Key.IsBoolean()) ||
+      (Key.IsNumber() && std::isnan(Key.AsNumber())))
+    throw std::invalid_argument("table keys must be numbers or booleans");
+  auto *Slot = std::get_if<std::shared_ptr<OwnedTable>>(&Data);
+  if (!Slot) {
+    Data = std::make_shared<OwnedTable>();
+    Slot = std::get_if<std::shared_ptr<OwnedTable>>(&Data);
+  }
+  if (Slot->use_count() > 1)
+    *Slot = std::make_shared<OwnedTable>(**Slot);
+
+  for (OwnedTable::KeyedEntry &Entry : (*Slot)->Keys) {
+    const bool Match =
+        Key.IsNumber() ? Entry.Key.IsNumber() &&
+                             Entry.Key.AsNumber() == Key.AsNumber()
+                       : Entry.Key.IsBoolean() &&
+                             Entry.Key.AsBoolean() == Key.AsBoolean();
+    if (Match) {
+      Entry.Value = std::move(FieldValue);
+      return *this;
+    }
+  }
+  (*Slot)->Keys.push_back(
+      OwnedTable::KeyedEntry{std::move(Key), std::move(FieldValue)});
+  return *this;
+}
+
 OwnedValue &OwnedValue::Append(OwnedValue Item) {
   auto *Slot = std::get_if<std::shared_ptr<OwnedTable>>(&Data);
   if (!Slot) {
@@ -184,6 +216,11 @@ int PushOwnedValue(lua_State *L, const OwnedValue &Value) {
     lua_createtable(L, ItemCount, FieldCount);
     // The table is new and has no metatable, so a raw write is the same as
     // lua_setfield without the strlen and the metamethod lookup.
+    for (const OwnedTable::KeyedEntry &Field : Table->Keys) {
+      PushOwnedValue(L, Field.Key);
+      PushOwnedValue(L, Field.Value);
+      lua_rawset(L, -3);
+    }
     for (const OwnedTable::Entry &Field : Table->Fields) {
       lua_pushlstring(L, Field.Key.data(), Field.Key.size());
       PushOwnedValue(L, Field.Value);
@@ -314,6 +351,23 @@ std::size_t OwnedValue::Size() const noexcept {
 std::size_t OwnedValue::FieldCount() const noexcept {
   const OwnedTable *Table = AsTable();
   return Table ? Table->Fields.size() : 0;
+}
+
+std::size_t OwnedValue::KeyCount() const noexcept {
+  const OwnedTable *Table = AsTable();
+  return Table ? Table->Keys.size() : 0;
+}
+
+const OwnedValue &OwnedValue::KeyAt(std::size_t Index) const noexcept {
+  static const OwnedValue Nil;
+  const OwnedTable *Table = AsTable();
+  return Table && Index < Table->Keys.size() ? Table->Keys[Index].Key : Nil;
+}
+
+const OwnedValue &OwnedValue::KeyValue(std::size_t Index) const noexcept {
+  static const OwnedValue Nil;
+  const OwnedTable *Table = AsTable();
+  return Table && Index < Table->Keys.size() ? Table->Keys[Index].Value : Nil;
 }
 
 const OwnedValue &OwnedValue::Element(std::size_t Index) const noexcept {

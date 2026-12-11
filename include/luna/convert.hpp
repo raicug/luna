@@ -220,6 +220,8 @@ bool ReadBasePointer(lua_State *L, int Index, TypeId ClassId,
                      void **Out) noexcept;
 // False for a borrowed object whose owner has been invalidated.
 bool IsObjectUsable(const Object *Instance) noexcept;
+// Checks the userdata's tag, size and registered class before reading it.
+Object *CheckedObject(lua_State *L, int Index) noexcept;
 bool StoreSharedPointer(lua_State *L, int Index, TypeId ClassId,
                         std::shared_ptr<void> &Out, std::string &Why);
 
@@ -228,8 +230,8 @@ inline bool ReadInstancePointer(lua_State *L, int Index, TypeId ClassId,
   if (lua_type(L, Index) != LUA_TUSERDATA)
     return false;
 
-  auto *Instance = static_cast<Object *>(lua_touserdata(L, Index));
-  if (!Instance || Instance->Magic != kObjectMagic)
+  Object *Instance = CheckedObject(L, Index);
+  if (!Instance)
     return false;
   // A class-typed position whose class never registered must not accept every
   // instance: the pointer is cast to the parameter's type.

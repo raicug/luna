@@ -171,9 +171,8 @@ struct Runtime {
   // In ascending Id order: a task is appended with the next id, and
   // compaction keeps the order, so Cancel finds a handle by binary search.
   std::vector<Task> Tasks;
-  // How many live tasks are parked on each wait key, so HasWaiters is a lookup
-  // and Wake can stop once it has found them all.
-  std::unordered_map<const void *, std::size_t> WaitCounts;
+  // Live task IDs parked on each wait key, so Wake need not scan all tasks.
+  std::unordered_map<const void *, std::vector<std::uint64_t>> WaitCounts;
   // No live task is due before this. A tick that comes earlier has nothing to
   // run and skips the walk over the task list. Every write to a task's Due
   // lowers it (NoteDue), and a full walk recomputes it.
@@ -229,17 +228,15 @@ struct Runtime {
   ~Runtime();
 
   void RequestStop(std::string Reason) {
-    {
-      std::lock_guard<std::mutex> Guard(StopLock);
-      StopReason = std::move(Reason);
-    }
+    std::lock_guard<std::mutex> Guard(StopLock);
+    StopReason = std::move(Reason);
     Stop.store(true, std::memory_order_release);
   }
 
   void ClearStop() {
-    Stop.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> Guard(StopLock);
     StopReason.clear();
+    Stop.store(false, std::memory_order_release);
   }
 
   std::string StopText() {

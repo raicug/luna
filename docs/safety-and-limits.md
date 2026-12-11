@@ -52,9 +52,9 @@ It is off by default (0). On, it costs one counter decrement per safepoint.
 
 ## Scheduler limits
 
-`StateOptions::MaxPendingTasks` limits live scheduler tasks, including tasks that are waiting or running. At the limit, a new task is refused. `StateOptions::MaxResumesPerTick` limits how many due tasks a call to `Tick` resumes directly; the next tick continues from where it left off. Immediate calls such as `Spawn`, `task.spawn`, `Execute` and `Await` keep their usual behaviour.
+`StateOptions::MaxPendingTasks` limits live scheduler tasks, including tasks that are waiting or running. At the limit, a new task is refused. `StateOptions::MaxResumesPerTick` limits how many due tasks a call to `Tick` resumes directly; the next tick continues from where it left off. Both default to zero (unlimited).
 
-Both default to zero (unlimited). Combine them with task instruction and memory budgets if scripts are untrusted.
+`StateOptions::MaxSynchronousResumes` limits how many times one synchronous `Execute`, `Chunk::Call` or `ReloadModule` resumes its own task, preventing an endless `wait(0)` loop from occupying the host thread forever. `Await` also returns pending rather than looping indefinitely. The default is 10,000; zero disables this limit. Combine these options with task instruction and memory budgets if scripts are untrusted.
 
 ## The memory limit
 

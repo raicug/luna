@@ -185,6 +185,15 @@ ErrorDiagnostic MakeError(lua_State *L, ErrorCategory Category) {
 namespace detail {
 Runtime::~Runtime() {
   Token->Alive.store(false, std::memory_order_release);
+  Resetting = true;
+  Committing = true;
+  for (Task &Entry : Tasks) {
+    std::shared_ptr<TaskRecord> Record = std::move(Entry.Record);
+    TaskRecord::Settle(Record, TaskStatus::Cancelled,
+                       ErrorDiagnostic(ErrorCategory::Runtime,
+                                       "the owning state is gone"),
+                       ValuePack());
+  }
   // The profiler's thread stops and the debugger lets go of the VM before it
   // closes; a promise settled from now on posts into a closed mailbox.
   StopTools(*this);
@@ -225,7 +234,9 @@ State *StateFromVM(void *VM) noexcept {
 bool SuspendCurrentChunk(void *VM, double DelaySeconds) {
   (void)VM;
   detail::SuspensionRequested = true;
-  detail::SuspensionDelay = DelaySeconds > 0.0 ? DelaySeconds : 0.0;
+  detail::SuspensionDelay =
+      !std::isfinite(DelaySeconds) ? DelaySeconds
+                                   : DelaySeconds > 0.0 ? DelaySeconds : 0.0;
   detail::SuspensionKey = nullptr;
   detail::SuspensionElapsed = false;
   return true;
@@ -248,6 +259,8 @@ void NoteDue(Runtime &R, double Due) noexcept {
 const char *TaskLimit(const Runtime &R) noexcept {
   if (R.Resetting)
     return "the state is being reset";
+  if (R.Committing)
+    return "the state's bindings are being registered";
   if (R.Settings.MaxPendingTasks != 0 &&
       R.Tasks.size() - R.DeadTasks >= R.Settings.MaxPendingTasks)
     return "the pending task limit was reached";
@@ -268,12 +281,15 @@ void SetWaitKey(Runtime &R, Task &Entry, const void *Key) {
     return;
   if (Entry.WaitKey) {
     const auto Found = R.WaitCounts.find(Entry.WaitKey);
-    if (Found != R.WaitCounts.end() && --Found->second == 0)
-      R.WaitCounts.erase(Found);
+    if (Found != R.WaitCounts.end()) {
+      std::erase(Found->second, Entry.Id);
+      if (Found->second.empty())
+        R.WaitCounts.erase(Found);
+    }
   }
   Entry.WaitKey = Key;
   if (Key)
-    ++R.WaitCounts[Key];
+    R.WaitCounts[Key].push_back(Entry.Id);
 }
 
 // The task a coroutine belongs to, if the scheduler already knows it.
@@ -344,6 +360,9 @@ bool CompleteSuspension(lua_State *L) {
   Runtime *R = RuntimeFromLua(L);
   if (!R)
     return false;
+  if (!Key && (!std::isfinite(Delay) ||
+               !std::isfinite(R->Clock + Delay)))
+    luaL_error(L, "the wait duration is not finite");
 
   Task *Entry = TaskOf(*R, L);
   if (!Entry) {
@@ -422,7 +441,7 @@ const StateOptions &State::Options() const noexcept {
 }
 
 void State::Sandbox() {
-  if (!IsReady())
+  if (!IsReady() || Core->Committing)
     return;
   luaL_sandbox(Core->L);
 }
@@ -732,7 +751,19 @@ void DrainInbox(detail::Runtime &R);
 // task parked on a wake makes the result pending.
 ExecutionResult DriveToEnd(detail::Runtime &R, std::size_t Index) {
   ErrorDiagnostic Failure;
+  std::size_t Resumes = 0;
   for (;;) {
+    if (R.Settings.MaxSynchronousResumes != 0 &&
+        Resumes++ >= R.Settings.MaxSynchronousResumes) {
+      ErrorDiagnostic Exhausted(ErrorCategory::Runtime,
+                                "the synchronous resume limit was reached");
+      std::shared_ptr<detail::TaskRecord> Record =
+          std::move(R.Tasks[Index].Record);
+      ReleaseTask(R, Index, true);
+      detail::TaskRecord::Settle(Record, TaskStatus::Failed, Exhausted,
+                                 ValuePack());
+      return ExecutionResult(std::move(Exhausted));
+    }
     DrainInbox(R);
     // Nothing else is due before NextDue, so the walk is skipped until then.
     if (R.NextDue <= R.Clock)
@@ -785,6 +816,14 @@ std::uint64_t StartTaskWith(lua_State *VM, StartMode Mode, double Delay,
   if (const char *Fault = TaskLimit(R)) {
     if (!R.Resetting)
       ReportFailure(R, 0, ErrorDiagnostic(ErrorCategory::Runtime, Fault));
+    return 0;
+  }
+  if (Mode == StartMode::After &&
+      (!std::isfinite(Delay) ||
+       !std::isfinite(R.Clock + std::max(0.0, Delay)))) {
+    ReportFailure(R, 0,
+                  ErrorDiagnostic(ErrorCategory::Runtime,
+                                  "the task delay is not finite"));
     return 0;
   }
   CompactTasks(R);
@@ -903,6 +942,8 @@ ExecutionResult State::ExecuteWith(std::string_view Source,
 namespace detail {
 namespace {
 bool SplitPath(std::string_view Path, std::vector<std::string> &Parts) {
+  if (Path.find('\0') != std::string_view::npos)
+    return false;
   std::size_t Start = 0;
   while (true) {
     const std::size_t Dot = Path.find('.', Start);
@@ -951,6 +992,11 @@ Runtime *Prepare(State &Owner, std::string_view Path,
   Runtime *R = Owner.GetRuntime();
   if (!R || !R->L) {
     Error = ErrorDiagnostic(ErrorCategory::Runtime, "the state is not ready");
+    return nullptr;
+  }
+  if (R->Committing) {
+    Error = ErrorDiagnostic(ErrorCategory::Runtime,
+                            "the state's bindings are being registered");
     return nullptr;
   }
   if (!SplitPath(Path, Parts)) {
@@ -1327,7 +1373,7 @@ RegistrationResult State::SetModuleLoader(ModuleLoader Loader) {
     return RegistrationResult(
         ErrorDiagnostic(ErrorCategory::Registration, "the state is not ready"));
   detail::Runtime &R = *Core;
-  if (R.ConfigurationLocked)
+  if (R.ConfigurationLocked || R.Committing)
     return RegistrationResult(ErrorDiagnostic(
         ErrorCategory::Registration, "the module loader is locked"));
   R.Modules = std::move(Loader);
@@ -1341,7 +1387,7 @@ RegistrationResult State::SetModuleResolver(ModuleResolver Resolver) {
     return RegistrationResult(
         ErrorDiagnostic(ErrorCategory::Registration, "the state is not ready"));
   detail::Runtime &R = *Core;
-  if (R.ConfigurationLocked)
+  if (R.ConfigurationLocked || R.Committing)
     return RegistrationResult(ErrorDiagnostic(
         ErrorCategory::Registration, "the module loader is locked"));
   if (!Resolver.Resolve || !Resolver.Load)
@@ -1441,7 +1487,7 @@ RegistrationResult State::InstallRequire() {
 }
 
 Chunk State::Load(std::string_view Source, std::string_view Name) {
-  if (!IsReady())
+  if (!IsReady() || Core->Committing)
     return Chunk();
 
   detail::Runtime &R = *Core;
@@ -1585,7 +1631,8 @@ void State::Tick(double DeltaSeconds) {
     return;
 
   detail::Runtime &R = *Core;
-  if (R.Resetting || !std::isfinite(DeltaSeconds))
+  if (R.Resetting || R.Committing || !std::isfinite(DeltaSeconds) ||
+      !std::isfinite(R.Clock + std::max(0.0, DeltaSeconds)))
     return;
   if (DeltaSeconds > 0.0)
     R.Clock += DeltaSeconds;
@@ -1715,16 +1762,20 @@ void State::Wake(const void *Key, std::function<int(void *)> Values) {
   const auto Counted = R.WaitCounts.find(Key);
   if (Counted == R.WaitCounts.end())
     return;
-  std::size_t Left = Counted->second;
-  for (detail::Task &Entry : R.Tasks) {
-    if (Entry.Dead || Entry.WaitKey != Key)
+  const std::vector<std::uint64_t> Ids = Counted->second;
+  for (const std::uint64_t Id : Ids) {
+    const auto Found =
+        std::lower_bound(R.Tasks.begin(), R.Tasks.end(), Id,
+                         [](const detail::Task &Entry, std::uint64_t Id) {
+                           return Entry.Id < Id;
+                         });
+    if (Found == R.Tasks.end() || Found->Id != Id || Found->Dead ||
+        Found->WaitKey != Key)
       continue;
-    detail::SetWaitKey(R, Entry, nullptr);
-    Entry.Due = R.Clock;
-    detail::NoteDue(R, Entry.Due);
-    Entry.Resume = Values;
-    if (--Left == 0)
-      break;
+    detail::SetWaitKey(R, *Found, nullptr);
+    Found->Due = R.Clock;
+    detail::NoteDue(R, Found->Due);
+    Found->Resume = Values;
   }
 }
 
@@ -2049,17 +2100,21 @@ ExecutionResult State::Await(const TaskHandle &Task,
   if (Task.Record->Owner != &R)
     return ExecutionResult(ErrorDiagnostic(
         ErrorCategory::Runtime, "the task belongs to another state"));
-  if (R.Resetting)
+  if (R.Resetting || R.Committing)
     return ExecutionResult(ErrorDiagnostic(
-        ErrorCategory::Runtime, "the state is being reset"));
+        ErrorCategory::Runtime, "the state is resetting or registering"));
 
   const auto Deadline = std::chrono::steady_clock::now() + Timeout;
-  std::size_t OtherPasses = 0;
+  std::size_t Resumes = 0;
   CompactTasks(R);
   PumpScope Scope(R);
   for (;;) {
     if (Task.IsDone())
       return detail::ResultOf(*Task.Record);
+    if ((R.Settings.MaxSynchronousResumes != 0 &&
+         Resumes++ >= R.Settings.MaxSynchronousResumes) ||
+        (Timeout.count() > 0 && std::chrono::steady_clock::now() >= Deadline))
+      return ExecutionResult::Pending();
     if (R.Stop.load(std::memory_order_acquire))
       return ExecutionResult(
           ErrorDiagnostic(ErrorCategory::Interrupted, R.StopText()));
@@ -2076,13 +2131,15 @@ ExecutionResult State::Await(const TaskHandle &Task,
       // Another scheduled task may be about to fire the awaited signal.
       // Advance virtual time as Execute does before waiting on the mailbox.
       if (R.NextDue != std::numeric_limits<double>::infinity() &&
-          OtherPasses++ < 64) {
+          (Timeout.count() <= 0 ||
+           std::chrono::steady_clock::now() < Deadline)) {
         if (R.NextDue > R.Clock)
           R.Clock = R.NextDue;
         PumpDue(R, R.Tasks.size(), *Index);
         continue;
       }
-      if (OtherPasses >= 64)
+      if (Timeout.count() <= 0 ||
+          std::chrono::steady_clock::now() >= Deadline)
         return ExecutionResult::Pending();
       detail::Mailbox &Mail = *R.Mail;
       std::unique_lock<std::mutex> Guard(Mail.Lock);
@@ -2158,7 +2215,8 @@ ExecutionResult State::ReloadModule(std::string_view Name, ReloadMode Mode) {
 }
 
 bool State::UnloadModule(std::string_view Name) {
-  if (!IsReady() || Core->ModuleCacheRef == LUA_NOREF)
+  if (!IsReady() || Core->Committing ||
+      Core->ModuleCacheRef == LUA_NOREF)
     return false;
   detail::Runtime &R = *Core;
   bool Was = false;
@@ -2523,26 +2581,41 @@ ModuleResolver MapResolver(std::map<std::string, std::string> Sources) {
 }
 
 ModuleResolver ChainResolvers(std::vector<ModuleResolver> Chain) {
-  auto Shared = std::make_shared<const std::vector<ModuleResolver>>(std::move(Chain));
+  struct ChainState {
+    std::vector<ModuleResolver> Sources;
+    std::mutex Lock;
+    std::unordered_map<std::string, std::size_t> Owners;
+  };
+  auto Shared = std::make_shared<ChainState>();
+  Shared->Sources = std::move(Chain);
   ModuleResolver Resolver;
   Resolver.Resolve = [Shared](std::string_view Name, std::string_view From)
       -> std::optional<std::string> {
-    for (const ModuleResolver &One : *Shared) {
+    for (std::size_t Index = 0; Index < Shared->Sources.size(); ++Index) {
+      const ModuleResolver &One = Shared->Sources[Index];
       if (!One.Resolve)
         continue;
-      if (std::optional<std::string> Key = One.Resolve(Name, From))
+      if (std::optional<std::string> Key = One.Resolve(Name, From)) {
+        std::lock_guard<std::mutex> Guard(Shared->Lock);
+        const auto [Found, Added] = Shared->Owners.emplace(*Key, Index);
+        if (!Added && Found->second != Index)
+          return std::nullopt;
         return Key;
+      }
     }
     return std::nullopt;
   };
   Resolver.Load = [Shared](std::string_view Key) -> std::optional<std::string> {
-    for (const ModuleResolver &One : *Shared) {
-      if (!One.Load)
-        continue;
-      if (std::optional<std::string> Source = One.Load(Key))
-        return Source;
+    std::size_t Index = 0;
+    {
+      std::lock_guard<std::mutex> Guard(Shared->Lock);
+      const auto Found = Shared->Owners.find(std::string(Key));
+      if (Found == Shared->Owners.end())
+        return std::nullopt;
+      Index = Found->second;
     }
-    return std::nullopt;
+    const ModuleResolver &One = Shared->Sources[Index];
+    return One.Load ? One.Load(Key) : std::nullopt;
   };
   return Resolver;
 }
