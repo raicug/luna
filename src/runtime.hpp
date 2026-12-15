@@ -148,6 +148,7 @@ struct Runtime {
   // Written by whichever thread asks for the stop, read by the VM thread.
   std::mutex StopLock;
   std::string StopReason;
+  bool StopIsBudget = false;
   std::uint64_t Steps = 0;
   bool BudgetTripped = false;
   bool LastInterrupted = false;
@@ -189,6 +190,9 @@ struct Runtime {
   bool Resetting = false;
   bool Committing = false;
   int HostCalls = 0;
+  bool HostBudgetOwner = false;
+  std::uint64_t HostSavedSteps = 0;
+  bool HostSavedTripped = false;
   // Counts every task resume made during a synchronous call.
   std::size_t *SynchronousResumes = nullptr;
   // The thread Delegate::Invoke runs on when no other invoke is using it.
@@ -232,12 +236,33 @@ struct Runtime {
   void RequestStop(std::string Reason) {
     std::lock_guard<std::mutex> Guard(StopLock);
     StopReason = std::move(Reason);
+    StopIsBudget = false;
     Stop.store(true, std::memory_order_release);
+  }
+
+  bool RequestBudgetStop(std::string Reason) {
+    std::lock_guard<std::mutex> Guard(StopLock);
+    if (Stop.load(std::memory_order_acquire))
+      return false;
+    StopReason = std::move(Reason);
+    StopIsBudget = true;
+    Stop.store(true, std::memory_order_release);
+    return true;
+  }
+
+  void ClearBudgetStop() {
+    std::lock_guard<std::mutex> Guard(StopLock);
+    if (!StopIsBudget)
+      return;
+    StopReason.clear();
+    StopIsBudget = false;
+    Stop.store(false, std::memory_order_release);
   }
 
   void ClearStop() {
     std::lock_guard<std::mutex> Guard(StopLock);
     StopReason.clear();
+    StopIsBudget = false;
     Stop.store(false, std::memory_order_release);
   }
 

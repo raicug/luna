@@ -63,14 +63,13 @@ void InterruptHook(lua_State *L, int Gc) {
 
   bool Stop = R->Stop.load(std::memory_order_acquire);
   if (!Stop && R->Steps != 0 && --R->Steps == 0) {
-    R->BudgetTripped = true;
-    R->RequestStop("instruction budget exhausted");
+    R->BudgetTripped =
+        R->RequestBudgetStop("instruction budget exhausted") || R->BudgetTripped;
     Stop = true;
   }
   if (!Stop && R->ActiveBudget) {
     if (const char *Spent = BudgetExceeded(*R, L)) {
-      R->BudgetTripped = true;
-      R->RequestStop(Spent);
+      R->BudgetTripped = R->RequestBudgetStop(Spent) || R->BudgetTripped;
       Stop = true;
     }
   }
@@ -324,10 +323,39 @@ Task *Adopt(Runtime &R, lua_State *L) {
   return &R.Tasks[AddTask(R, std::move(Entry))];
 }
 
+void BeginHostCall(Runtime &R) noexcept {
+  if (R.HostCalls++ != 0)
+    return;
+  R.HostBudgetOwner = !R.HasRunning;
+  if (!R.HostBudgetOwner)
+    return;
+  R.HostSavedSteps = R.Steps;
+  R.HostSavedTripped = R.BudgetTripped;
+  R.Steps = R.Settings.InstructionBudget;
+  R.BudgetTripped = false;
+}
+
+void EndHostCall(Runtime &R) noexcept {
+  if (--R.HostCalls != 0 || !R.HostBudgetOwner)
+    return;
+  if (R.BudgetTripped)
+    R.ClearBudgetStop();
+  R.Steps = R.HostSavedSteps;
+  R.BudgetTripped = R.HostSavedTripped;
+  R.HostBudgetOwner = false;
+}
+
+struct HostCallScope {
+  explicit HostCallScope(Runtime &R) : R(R) { BeginHostCall(R); }
+  ~HostCallScope() { EndHostCall(R); }
+  Runtime &R;
+};
+
 lua_State *AcquireCallThread(lua_State *Main) {
   Runtime *R = RuntimeFromLua(Main);
   if (R && R->SpareThread && !R->SpareBusy) {
     R->SpareBusy = true;
+    BeginHostCall(*R);
     return R->SpareThread;
   }
   lua_State *Thread = lua_newthread(Main);
@@ -338,14 +366,19 @@ lua_State *AcquireCallThread(lua_State *Main) {
     R->SpareThread = Thread;
     R->SpareBusy = true;
   }
+  if (R)
+    BeginHostCall(*R);
   return Thread;
 }
 
 void ReleaseCallThread(lua_State *Main, lua_State *Thread, int Base) noexcept {
   lua_settop(Thread, 0);
   Runtime *R = RuntimeFromLua(Main);
-  if (R && Thread == R->SpareThread)
-    R->SpareBusy = false;
+  if (R) {
+    if (Thread == R->SpareThread)
+      R->SpareBusy = false;
+    EndHostCall(*R);
+  }
   lua_settop(Main, Base);
 }
 
@@ -565,7 +598,7 @@ int ResumeTask(detail::Runtime &R, std::size_t Index, int Arguments = 0) {
   R.LastInterrupted = StoppedMidRun && Status != 0;
   if (R.BudgetTripped) {
     R.BudgetTripped = false;
-    R.ClearStop();
+    R.ClearBudgetStop();
   }
 
   R.HasRunning = OuterRunning;
@@ -1105,26 +1138,8 @@ bool GlobalCall(State &Owner, std::string_view Path,
         lua_xmove(L, Co, 1);
         lua_checkstack(Co, 64);
         const int Count = PushArguments(Co);
-        // A host call is not a scheduler task, but must still honour the
-        // state's instruction budget and refuse a reentrant Reset.
-        struct HostScope {
-          Runtime &R;
-          std::uint64_t Steps;
-          bool Tripped;
-          explicit HostScope(Runtime &R)
-              : R(R), Steps(R.Steps), Tripped(R.BudgetTripped) {
-            ++R.HostCalls;
-            R.Steps = R.Settings.InstructionBudget;
-            R.BudgetTripped = false;
-          }
-          ~HostScope() {
-            if (R.BudgetTripped)
-              R.ClearStop();
-            R.Steps = Steps;
-            R.BudgetTripped = Tripped;
-            --R.HostCalls;
-          }
-        } Scope{*R};
+        // A host call shares the running script's remaining budget.
+        HostCallScope Scope(*R);
         if (lua_pcall(Co, Count, Results, 0) != 0) {
           const bool Stopped = R->Stop.load(std::memory_order_acquire);
           Raised = MakeError(Co, Stopped ? ErrorCategory::Interrupted

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <clocale>
 #include <cmath>
 #include <cstdint>
@@ -17,6 +18,7 @@
 #include <stdexcept>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -4291,6 +4293,29 @@ void TestSchedulerCorrections() {
   }
 }
 
+template <class F>
+auto RunWithBudgetWatchdog(luna::State &S, F &&Call, bool &TimedOut) {
+  std::mutex Lock;
+  std::condition_variable Wake;
+  bool Finished = false;
+  std::thread Watchdog([&] {
+    std::unique_lock<std::mutex> Guard(Lock);
+    if (!Wake.wait_for(Guard, std::chrono::seconds(2),
+                       [&] { return Finished; })) {
+      TimedOut = true;
+      S.RequestInterrupt("instruction-budget watchdog");
+    }
+  });
+  auto Result = Call();
+  {
+    std::lock_guard<std::mutex> Guard(Lock);
+    Finished = true;
+  }
+  Wake.notify_one();
+  Watchdog.join();
+  return Result;
+}
+
 void TestRegistrationAndValueCorrections() {
   {
     luna::State S;
@@ -4330,6 +4355,160 @@ void TestRegistrationAndValueCorrections() {
               .IsSuccess() &&
               !S.Call<double>("expensive").IsSuccess(),
           "a host call respects the state's instruction budget");
+  }
+
+  {
+    luna::StateOptions Options;
+    Options.InstructionBudget = 100000;
+    luna::State S(Options);
+    luna::Delegate<void()> Handler;
+    S.Bindings().Register("hold", [&](luna::Delegate<void()> Fn) {
+      Handler = std::move(Fn);
+    });
+    Check(S.Execute("runaway = true "
+                    "hold(function() "
+                    "if runaway then while true do end end "
+                    "local sum = 0 for i = 1, 250 do sum += i end end)")
+              .IsSuccess(),
+          "a budgeted delegate can be captured");
+
+    bool TimedOut = false;
+    const auto Failed = RunWithBudgetWatchdog(
+        S, [&] { return Handler.Invoke(); }, TimedOut);
+    Check(!TimedOut && !Failed.IsSuccess() &&
+              Failed.Diagnostic().find("instruction budget exhausted") !=
+                  std::string::npos,
+          "a runaway Invoke reports the instruction budget, not the watchdog");
+    Check(!S.IsInterruptPending(),
+          "a budgeted Invoke clears its own stop after returning");
+    Check(S.Set("runaway", false).IsSuccess() && Handler.Invoke().IsSuccess(),
+          "the same delegate and state work after exhausting a budget");
+
+    int Invoked = 0;
+    for (; Invoked < 600; ++Invoked)
+      if (!Handler.Invoke().IsSuccess())
+        break;
+    Check(Invoked == 600,
+          "separate short Invokes each get a fresh instruction budget");
+
+    S.RequestInterrupt("external stop");
+    const auto Interrupted = Handler.Invoke();
+    Check(!Interrupted.IsSuccess() &&
+              Interrupted.Diagnostic().find("external stop") !=
+                  std::string::npos &&
+              S.IsInterruptPending(),
+          "Invoke preserves a pending host RequestInterrupt");
+    S.ClearInterrupt();
+    Check(Handler.Invoke().IsSuccess(),
+          "Invoke succeeds after a host interrupt is cleared");
+  }
+
+  {
+    luna::StateOptions Options;
+    Options.InstructionBudget = 120;
+    luna::State S(Options);
+    luna::Delegate<void()> Inner;
+    S.Bindings().Register("hold", [&](luna::Delegate<void()> Fn) {
+      Inner = std::move(Fn);
+    });
+    S.Bindings().Register("invoke", [&] {
+      const auto Result = Inner.Invoke();
+      if (!Result.IsSuccess())
+        throw std::runtime_error(Result.Diagnostic());
+    });
+    Check(S.Execute("hold(function() local sum = 0 "
+                    "for i = 1, 20 do sum += i end end) "
+                    "function nestedInvoke() while true do invoke() end end")
+              .IsSuccess(),
+          "a nested Invoke budget fixture compiles");
+    bool TimedOut = false;
+    const auto Result = RunWithBudgetWatchdog(
+        S, [&] { return S.Execute("nestedInvoke()"); }, TimedOut);
+    Check(!TimedOut && Result.IsInterrupted() && Result.Diagnostic() &&
+              Result.Diagnostic()->Message().find("instruction budget exhausted") !=
+                  std::string::npos,
+          "an outer task cannot reset its budget through nested Invoke");
+  }
+
+  {
+    luna::StateOptions Options;
+    Options.InstructionBudget = 120;
+    luna::State S(Options);
+    S.Bindings().Register("callInner", [&] {
+      const auto Result = S.Call<double>("inner");
+      if (!Result.IsSuccess())
+        throw std::runtime_error(Result.Message());
+    });
+    Check(S.Execute("function inner() local sum = 0 "
+                    "for i = 1, 20 do sum += i end return sum end "
+                    "function nestedCall() while true do callInner() end end")
+              .IsSuccess(),
+          "a nested State::Call budget fixture compiles");
+    bool TimedOut = false;
+    const auto Result = RunWithBudgetWatchdog(
+        S, [&] { return S.Call<void>("nestedCall"); }, TimedOut);
+    Check(!TimedOut && !Result.IsSuccess() && Result.Diagnostic() &&
+              Result.Diagnostic()->Message().find("instruction budget exhausted") !=
+                  std::string::npos,
+          "an outer script cannot reset its budget through nested State::Call");
+  }
+
+  {
+    luna::State S;
+    luna::Delegate<void()> Inner;
+    S.Bindings().Register("hold", [&](luna::Delegate<void()> Fn) {
+      Inner = std::move(Fn);
+    });
+    S.Bindings().Register("invoke", [&] {
+      const auto Result = Inner.Invoke();
+      if (!Result.IsSuccess())
+        throw std::runtime_error(Result.Diagnostic());
+    });
+    Check(S.Execute("hold(function() local sum = 0 "
+                    "for i = 1, 1000 do sum += i end end)")
+              .IsSuccess(),
+          "a task-budgeted nested delegate is captured");
+    luna::TaskBudget Budget;
+    Budget.InstructionsPerResume = 100;
+    const auto Task = S.SpawnTask("invoke()", "budgeted-invoke", Budget);
+    Check(Task.Status() == luna::TaskStatus::Failed && Task.Error() &&
+              Task.Error()->Message().find("task instruction budget exhausted") !=
+                  std::string::npos,
+          "nested Invoke still charges the running task budget");
+  }
+
+  {
+    luna::StateOptions Options;
+    Options.InstructionBudget = 100000;
+    luna::State S(Options);
+    luna::Delegate<double()> Number;
+    luna::Delegate<void()> Thrower;
+    S.Bindings().Register("hold", [&](luna::Delegate<double()> Fn,
+                                       luna::Delegate<void()> Bad) {
+      Number = std::move(Fn);
+      Thrower = std::move(Bad);
+    });
+    Check(S.Execute("runaway = true "
+                    "hold(function() if runaway then while true do end end "
+                    "return 17 end, function() error('expected handler error') end)")
+              .IsSuccess(),
+          "a non-void and throwing delegate can be captured");
+    bool TimedOut = false;
+    const auto Failed = RunWithBudgetWatchdog(
+        S, [&] { return Number.Invoke(); }, TimedOut);
+    Check(!TimedOut && !Failed.IsSuccess() &&
+              Failed.Diagnostic().find("instruction budget exhausted") !=
+                  std::string::npos,
+          "a non-void Invoke is subject to the instruction budget");
+    Check(S.Set("runaway", false).IsSuccess() &&
+              Number.Invoke().ValueOr(-1.0) == 17.0,
+          "a non-void Invoke restores its budget after failure");
+    const auto Threw = Thrower.Invoke();
+    Check(!Threw.IsSuccess() &&
+              Threw.Diagnostic().find("expected handler error") !=
+                  std::string::npos &&
+              Number.Invoke().ValueOr(-1.0) == 17.0,
+          "an ordinary delegate exception restores the host call budget");
   }
 
   {

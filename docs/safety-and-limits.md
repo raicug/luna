@@ -48,6 +48,8 @@ options.InstructionBudget = 50'000'000;
 
 The budget counts safepoints with the same hook. A script that uses them all stops with `instruction budget exhausted` and `ErrorCategory::Interrupted`. The count starts again on each resume, so a script that yields gets a fresh budget each time. A long-lived task is not stopped for living long, only for one slice that runs too long.
 
+The budget also applies to `State::Call` and `Delegate::Invoke`, with a fresh count for each independent host call. When either is called from a running script, it shares that script's remaining count rather than resetting it. An `Invoke` that exhausts its budget returns a failed `DelegateCallResult` (or `DelegateReturn`) whose diagnostic contains `instruction budget exhausted`. A budget failure is cleared after the outermost call ends, but a host `RequestInterrupt` remains pending until explicitly cleared.
+
 It is off by default (0). On, it costs one counter decrement per safepoint.
 
 ## Scheduler limits

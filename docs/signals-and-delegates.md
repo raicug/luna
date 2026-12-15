@@ -62,6 +62,8 @@ For a non-`void` `R`, `Invoke` returns a `DelegateReturn<R>`. A result that cann
 - it works while that script is suspended, without disturbing it;
 - it cannot `wait`, because the host called it and there is no task to suspend. `wait` raises `cannot wait here` instead of doing nothing. A handler that needs to wait should be started with `Spawn`, `Defer` or `SpawnAfter`.
 
+When `StateOptions::InstructionBudget` is nonzero, each host-initiated `Invoke` gets its own full budget. Exhausting it fails the call with `instruction budget exhausted`, and the same delegate can run again afterward. An `Invoke` made while a script is already running instead uses the outer script's remaining budget, so nested callbacks cannot reset the limit. A host `RequestInterrupt` is not cleared by `Invoke`.
+
 A delegate releases its function when its last copy is destroyed, which has to happen on the state's thread. Release delegates before the state, or on the same thread.
 
 ## Signals
